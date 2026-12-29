@@ -1001,6 +1001,9 @@ impl LogReader {
                     if self.advance_segment().await? {
                         continue;
                     }
+                    if let Some(file) = self.file.as_mut() {
+                        file.seek(SeekFrom::Start(start)).await?;
+                    }
                     return Ok(None);
                 }
                 Err(ReadFault::Io(e)) => return Err(e),

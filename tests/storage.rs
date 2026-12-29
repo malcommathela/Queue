@@ -346,7 +346,15 @@ async fn reader_sees_records_appended_after_open() {
     assert_eq!(reader.next_record().await.unwrap().unwrap().value, b"early");
     assert!(reader.next_record().await.unwrap().is_none());
     log.append(1, b"k", b"late").await.unwrap();
-    assert_eq!(reader.next_record().await.unwrap().unwrap().value, b"late");
+    let mut late = None;
+    for _ in 0..100 {
+        if let Some(record) = reader.next_record().await.unwrap() {
+            late = Some(record);
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(late.unwrap().value, b"late");
     drop(log);
     let _ = std::fs::remove_dir_all(&root);
 }

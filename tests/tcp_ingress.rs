@@ -1,7 +1,12 @@
-use chronos_mq::dispatcher::{spawn_dispatcher, DispatcherConfig, SequencedMessage};
+use chronos_mq::consumer::InMemoryVisibility;
+use chronos_mq::dispatcher::{spawn_dispatcher, DispatcherConfig, LaneOutcome};
 use chronos_mq::frame::{encode_frame, encode_frame_with_limits, FrameLimits, RawMessage};
 use chronos_mq::server::run_server;
+use chronos_mq::storage::{LogOffset, LogReader, SegmentConfig, StoredRecord};
 use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -36,20 +41,41 @@ impl ServerOnly {
     }
 }
 
+static PIPELINE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn pipeline_temp_root() -> PathBuf {
+    let n = PIPELINE_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let root =
+        std::env::temp_dir().join(format!("chronos-tcp-pipeline-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    root
+}
+
 struct FullPipeline {
     addr: SocketAddr,
     shutdown_tx: watch::Sender<bool>,
     ingress_tx: Option<mpsc::Sender<RawMessage>>,
     server_handle: JoinHandle<std::io::Result<()>>,
-    dispatcher_handle: JoinHandle<Vec<Vec<SequencedMessage>>>,
+    dispatcher_handle: JoinHandle<Result<Vec<LaneOutcome>, chronos_mq::storage::StorageError>>,
+    storage_root: PathBuf,
+    segment_config: SegmentConfig,
 }
 
 impl FullPipeline {
-    async fn start(ingress_capacity: usize, config: DispatcherConfig, limits: FrameLimits) -> Self {
+    async fn start(
+        ingress_capacity: usize,
+        mut config: DispatcherConfig,
+        limits: FrameLimits,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = mpsc::channel(ingress_capacity);
-        let dispatcher_handle = spawn_dispatcher(rx, config).unwrap();
+        config.storage_root = pipeline_temp_root();
+        let storage_root = config.storage_root.clone();
+        let segment_config = config.segment_config;
+        let dispatcher_handle =
+            spawn_dispatcher(rx, config, Arc::new(InMemoryVisibility::new())).unwrap();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let server_handle = tokio::spawn(run_server(listener, tx.clone(), limits, shutdown_rx));
         Self {
@@ -58,21 +84,51 @@ impl FullPipeline {
             ingress_tx: Some(tx),
             server_handle,
             dispatcher_handle,
+            storage_root,
+            segment_config,
         }
     }
 
-    async fn finish(mut self) -> Vec<Vec<SequencedMessage>> {
-        drop(self.ingress_tx.take());
-        let _ = self.shutdown_tx.send(true);
-        tokio::time::timeout(Duration::from_secs(5), self.server_handle)
+    async fn finish(self) -> Vec<Vec<StoredRecord>> {
+        let Self {
+            ingress_tx,
+            shutdown_tx,
+            server_handle,
+            dispatcher_handle,
+            storage_root,
+            segment_config,
+            ..
+        } = self;
+        drop(ingress_tx);
+        let _ = shutdown_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(5), server_handle)
             .await
             .unwrap()
             .unwrap()
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), self.dispatcher_handle)
+        let outcomes = tokio::time::timeout(Duration::from_secs(5), dispatcher_handle)
             .await
             .unwrap()
             .unwrap()
+            .unwrap();
+        let mut lanes = Vec::new();
+        for outcome in &outcomes {
+            let mut reader = LogReader::open(
+                &storage_root,
+                outcome.partition,
+                segment_config,
+                LogOffset::ZERO,
+            )
+            .await
+            .unwrap();
+            let mut records = Vec::new();
+            while let Some(record) = reader.next_record().await.unwrap() {
+                records.push(record);
+            }
+            assert_eq!(records.len() as u64, outcome.records_appended);
+            lanes.push(records);
+        }
+        lanes
     }
 }
 
@@ -280,6 +336,12 @@ async fn concurrent_clients_preserve_per_key_order_and_contiguous_sequences() {
         DispatcherConfig {
             lane_count: 4,
             lane_capacity: 64,
+            storage_root: PathBuf::from("unused-overwritten-by-start"),
+            segment_config: SegmentConfig {
+                max_segment_size: 4096,
+                max_segment_age: None,
+                max_record_size: 8192,
+            },
         },
         FrameLimits::default(),
     )
@@ -305,18 +367,18 @@ async fn concurrent_clients_preserve_per_key_order_and_contiguous_sequences() {
     assert_eq!(total, 160);
     let mut sequences: Vec<u64> = lanes
         .iter()
-        .flat_map(|l| l.iter().map(|r| r.sequence))
+        .flat_map(|l| l.iter().map(|r| r.producer_sequence))
         .collect();
     sequences.sort_unstable();
     assert_eq!(sequences, (0..160).collect::<Vec<u64>>());
     for c in 0..8u32 {
         let key = format!("client-{c}");
-        let mut records: Vec<&SequencedMessage> = lanes
+        let mut records: Vec<&StoredRecord> = lanes
             .iter()
             .flatten()
             .filter(|r| r.key == key.as_bytes())
             .collect();
-        records.sort_by_key(|r| r.sequence);
+        records.sort_by_key(|r| r.producer_sequence);
         let values: Vec<u32> = records
             .iter()
             .map(|r| u32::from_be_bytes(r.value.clone().try_into().unwrap()))
