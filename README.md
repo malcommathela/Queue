@@ -16,9 +16,27 @@ The networking layer may use Tokio for connection management. The execution pipe
 
 ## Current status
 
-The initial repository is a project scaffold. The first implementation milestone is tracked in [Issue #1](https://github.com/malcommathela/Queue/issues/1).
+Milestone 1 (Issue #1) is implemented: a Tokio TCP ingress server with the protocol below feeding a single dispatcher that assigns global sequence IDs and routes by key hash to bounded lane queues. Lane workers currently collect records in memory; segmented storage, the reorder buffer, consumer groups, and acknowledgements are later milestones (see [docs/ROADMAP.md](docs/ROADMAP.md)).
 
-See [docs/ROADMAP.md](docs/ROADMAP.md) for the staged implementation plan.
+Run the broker with `cargo run -- 127.0.0.1:7878` (address optional, defaults to `127.0.0.1:7878`). There is no acknowledgement protocol yet: a producer learns only that its bytes were written.
+
+## Protocol v1
+
+All integers are unsigned big-endian.
+
+| Field | Width | Encoding |
+|---|---:|---|
+| Frame length | 4 bytes | bytes following this field; must equal `8 + key_len + value_len` |
+| Key length | 4 bytes | 1..=1024 by default |
+| Value length | 4 bytes | may be 0 |
+| Key | variable | opaque bytes |
+| Value | variable | opaque bytes |
+
+- Empty keys are rejected: keys define routing and per-key ordering identity, so they must be non-empty.
+- `frame_length` must be at least 8 and at most 1 MiB by default, and is validated (with checked arithmetic) before any body allocation. `FrameLimits` centralizes both bounds.
+- A clean EOF exactly between frames ends a connection normally; EOF inside a header or body rejects the partial frame and closes the connection.
+- Decoded messages enter a bounded ingress channel (1024 by default); a full channel blocks connection handlers, applying backpressure instead of buffering without bound.
+- Sequence assignment happens only in the single dispatcher task. Its key hash is stable for a given lane count, so one key always reaches one lane in submission order.
 
 ## Engineering principles
 
