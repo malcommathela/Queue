@@ -20,7 +20,7 @@ fn temp_root(name: &str) -> PathBuf {
     root
 }
 
-async fn read_lane(root: &PathBuf, lane: u32) -> Vec<StoredRecord> {
+async fn read_lane(root: &std::path::Path, lane: u32) -> Vec<StoredRecord> {
     let config = SegmentConfig {
         max_segment_size: 4096,
         max_segment_age: None,

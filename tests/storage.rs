@@ -96,7 +96,7 @@ async fn segment_rotation_at_size_threshold() {
     {
         let mut log = SegmentedLog::open(&root, partition, config).await.unwrap();
         for i in 0..30u64 {
-            log.append(i, b"k", &vec![b'x'; 40]).await.unwrap();
+            log.append(i, b"k", &[b'x'; 40]).await.unwrap();
         }
         assert!(
             log.segments().len() > 1,
@@ -176,7 +176,7 @@ async fn non_increasing_sequence_rejected() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-async fn corrupt_byte(path: &PathBuf, offset: u64) {
+async fn corrupt_byte(path: &std::path::Path, offset: u64) {
     let mut file = tokio::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -257,7 +257,7 @@ async fn crc_corruption_in_sealed_segment_is_hard_error() {
     {
         let mut log = SegmentedLog::open(&root, partition, config).await.unwrap();
         for i in 0..30u64 {
-            log.append(i, b"k", &vec![b'x'; 40]).await.unwrap();
+            log.append(i, b"k", &[b'x'; 40]).await.unwrap();
         }
         assert!(log.segments().len() > 1);
     }

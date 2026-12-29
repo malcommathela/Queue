@@ -817,8 +817,10 @@ impl LogReader {
                 });
             }
             let scan = scan_segment(&path, config.max_record_size, &mut last_sequence).await?;
-            if scan.fault.is_some() && idx + 1 != file_count {
-                return Err(fault_to_error(&path, scan.fault.as_ref().unwrap()));
+            if let Some(fault) = &scan.fault {
+                if idx + 1 != file_count {
+                    return Err(fault_to_error(&path, fault));
+                }
             }
             let size_bytes = tokio::fs::metadata(&path).await?.len();
             cumulative = LogOffset(cumulative.0 + scan.record_count);

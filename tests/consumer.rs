@@ -26,7 +26,7 @@ fn config() -> SegmentConfig {
 }
 
 async fn append_records(
-    root: &PathBuf,
+    root: &std::path::Path,
     partition: PartitionId,
     count: u64,
     seq_start: u64,
