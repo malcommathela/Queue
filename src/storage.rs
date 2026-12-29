@@ -1,0 +1,1020 @@
+use crate::frame::MAX_FRAME_SIZE;
+use std::fmt;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+use tokio::fs::File;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
+
+pub const FORMAT_VERSION: u8 = 1;
+pub const DEFAULT_MAX_SEGMENT_SIZE: u64 = 64 << 20;
+pub const DEFAULT_MAX_RECORD_SIZE: usize = MAX_FRAME_SIZE + 64;
+pub const RECORD_LEN_BYTES: usize = 4;
+pub const RECORD_HEADER_BYTES: usize = 25;
+pub const RECORD_FIXED_AFTER_LEN: usize = 21;
+
+const CRC_TABLE: [u32; 256] = make_crc_table();
+
+const fn make_crc_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            c = if c & 1 != 0 {
+                0xEDB8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
+            k += 1;
+        }
+        table[i] = c;
+        i += 1;
+    }
+    table
+}
+
+pub fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in data {
+        crc = CRC_TABLE[((crc ^ u32::from(byte)) & 0xFF) as usize] ^ (crc >> 8);
+    }
+    crc ^ 0xFFFF_FFFF
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct LogOffset(pub u64);
+
+impl LogOffset {
+    pub const ZERO: Self = Self(0);
+
+    pub fn inc(self) -> Self {
+        Self(self.0 + 1)
+    }
+}
+
+impl fmt::Display for LogOffset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct PartitionId(pub u32);
+
+impl PartitionId {
+    pub fn dir_name(self) -> String {
+        format!("partition-{:06}", self.0)
+    }
+
+    pub fn path_in(self, root: &Path) -> PathBuf {
+        root.join(self.dir_name())
+    }
+}
+
+impl fmt::Display for PartitionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "partition-{:06}", self.0)
+    }
+}
+
+#[derive(Debug)]
+pub enum StorageError {
+    Io(io::Error),
+    InvalidConfig(&'static str),
+    EmptyKey,
+    RecordTooLarge {
+        len: usize,
+        max: usize,
+    },
+    Corruption {
+        path: PathBuf,
+        byte_offset: u64,
+        reason: &'static str,
+    },
+    UnsupportedVersion {
+        path: PathBuf,
+        byte_offset: u64,
+        found: u8,
+    },
+    InvalidGroupId,
+    OffsetOutOfRange {
+        offset: LogOffset,
+        end: LogOffset,
+    },
+    OffsetRegression {
+        committed: LogOffset,
+        attempted: LogOffset,
+    },
+    OffsetBeyondDelivered {
+        attempted: LogOffset,
+        delivered_through: LogOffset,
+    },
+}
+
+impl fmt::Display for StorageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "storage io error: {e}"),
+            Self::InvalidConfig(reason) => write!(f, "invalid storage config: {reason}"),
+            Self::EmptyKey => write!(f, "record key must not be empty"),
+            Self::RecordTooLarge { len, max } => {
+                write!(f, "record length {len} exceeds maximum {max}")
+            }
+            Self::Corruption {
+                path,
+                byte_offset,
+                reason,
+            } => {
+                write!(
+                    f,
+                    "corruption in {} at byte {byte_offset}: {reason}",
+                    path.display()
+                )
+            }
+            Self::UnsupportedVersion {
+                path,
+                byte_offset,
+                found,
+            } => {
+                write!(
+                    f,
+                    "unsupported record version {found} in {} at byte {byte_offset}",
+                    path.display()
+                )
+            }
+            Self::InvalidGroupId => write!(f, "invalid consumer group id"),
+            Self::OffsetOutOfRange { offset, end } => {
+                write!(f, "offset {offset} out of range, log end is {end}")
+            }
+            Self::OffsetRegression {
+                committed,
+                attempted,
+            } => {
+                write!(f, "offset regression from {committed} to {attempted}")
+            }
+            Self::OffsetBeyondDelivered {
+                attempted,
+                delivered_through,
+            } => {
+                write!(f, "cannot commit offset {attempted} beyond delivered records through {delivered_through}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for StorageError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for StorageError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SegmentConfig {
+    pub max_segment_size: u64,
+    pub max_segment_age: Option<Duration>,
+    pub max_record_size: usize,
+}
+
+impl Default for SegmentConfig {
+    fn default() -> Self {
+        Self {
+            max_segment_size: DEFAULT_MAX_SEGMENT_SIZE,
+            max_segment_age: None,
+            max_record_size: DEFAULT_MAX_RECORD_SIZE,
+        }
+    }
+}
+
+impl SegmentConfig {
+    pub fn validate(&self) -> Result<(), StorageError> {
+        if self.max_segment_size < RECORD_HEADER_BYTES as u64 {
+            return Err(StorageError::InvalidConfig(
+                "max_segment_size smaller than a record header",
+            ));
+        }
+        if self.max_record_size <= RECORD_HEADER_BYTES {
+            return Err(StorageError::InvalidConfig(
+                "max_record_size smaller than a record header",
+            ));
+        }
+        if matches!(self.max_segment_age, Some(age) if age.is_zero()) {
+            return Err(StorageError::InvalidConfig(
+                "max_segment_age must be non-zero when set",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StoredRecord {
+    pub offset: LogOffset,
+    pub producer_sequence: u64,
+    pub key: Vec<u8>,
+    pub value: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LogPosition {
+    pub offset: LogOffset,
+    pub segment_base: LogOffset,
+    pub byte_offset: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SegmentInfo {
+    pub base_offset: LogOffset,
+    pub size_bytes: u64,
+    pub record_count: u64,
+    pub created_at: SystemTime,
+    pub path: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RecoveryReport {
+    pub records_recovered: u64,
+    pub segments: usize,
+    pub torn_tail_truncated_bytes: u64,
+}
+
+pub fn encode_record(sequence: u64, key: &[u8], value: &[u8]) -> Result<Vec<u8>, StorageError> {
+    encode_record_with_limits(sequence, key, value, DEFAULT_MAX_RECORD_SIZE)
+}
+
+pub fn encode_record_with_limits(
+    sequence: u64,
+    key: &[u8],
+    value: &[u8],
+    max_record_size: usize,
+) -> Result<Vec<u8>, StorageError> {
+    if key.is_empty() {
+        return Err(StorageError::EmptyKey);
+    }
+    let after_len = RECORD_FIXED_AFTER_LEN
+        .checked_add(key.len())
+        .and_then(|n| n.checked_add(value.len()))
+        .ok_or(StorageError::RecordTooLarge {
+            len: usize::MAX,
+            max: max_record_size,
+        })?;
+    let total = RECORD_LEN_BYTES
+        .checked_add(after_len)
+        .ok_or(StorageError::RecordTooLarge {
+            len: usize::MAX,
+            max: max_record_size,
+        })?;
+    if total > max_record_size {
+        return Err(StorageError::RecordTooLarge {
+            len: total,
+            max: max_record_size,
+        });
+    }
+    if after_len > u32::MAX as usize {
+        return Err(StorageError::RecordTooLarge {
+            len: total,
+            max: max_record_size,
+        });
+    }
+    let mut crc_data = Vec::with_capacity(after_len - 4);
+    crc_data.push(FORMAT_VERSION);
+    crc_data.extend_from_slice(&sequence.to_be_bytes());
+    crc_data.extend_from_slice(&(key.len() as u32).to_be_bytes());
+    crc_data.extend_from_slice(&(value.len() as u32).to_be_bytes());
+    crc_data.extend_from_slice(key);
+    crc_data.extend_from_slice(value);
+    let crc = crc32(&crc_data);
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&(after_len as u32).to_be_bytes());
+    out.extend_from_slice(&crc_data[..1]);
+    out.extend_from_slice(&crc.to_be_bytes());
+    out.extend_from_slice(&crc_data[1..]);
+    Ok(out)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FaultKind {
+    Truncated,
+    InvalidLength,
+    RecordTooLarge,
+    UnsupportedVersion(u8),
+    InconsistentLengths,
+    EmptyKey,
+    CrcMismatch,
+    NonMonotonicSequence,
+}
+
+impl FaultKind {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Truncated => "truncated record",
+            Self::InvalidLength => "invalid record length",
+            Self::RecordTooLarge => "record exceeds maximum size",
+            Self::UnsupportedVersion(_) => "unsupported record version",
+            Self::InconsistentLengths => "record lengths inconsistent",
+            Self::EmptyKey => "empty key",
+            Self::CrcMismatch => "crc32 mismatch",
+            Self::NonMonotonicSequence => "producer sequence not strictly increasing",
+        }
+    }
+}
+
+struct ScanFault {
+    kind: FaultKind,
+    byte_offset: u64,
+    declared_total: Option<u64>,
+}
+
+struct ParsedRecord {
+    producer_sequence: u64,
+    key: Vec<u8>,
+    value: Vec<u8>,
+    total_len: u64,
+}
+
+struct Header {
+    version: u8,
+    crc: u32,
+    producer_sequence: u64,
+    key_len: usize,
+    value_len: usize,
+    declared_total: u64,
+}
+
+fn parse_header(buf: &[u8], max_record_size: usize) -> Result<Header, ScanFault> {
+    let record_len = u32::from_be_bytes(buf[..4].try_into().unwrap()) as usize;
+    let declared_total = RECORD_LEN_BYTES as u64 + record_len as u64;
+    let sane =
+        (RECORD_FIXED_AFTER_LEN..=(max_record_size - RECORD_LEN_BYTES)).contains(&record_len);
+    let declared = if sane { Some(declared_total) } else { None };
+    let fault = |kind| ScanFault {
+        kind,
+        byte_offset: 0,
+        declared_total: declared,
+    };
+    if record_len < RECORD_FIXED_AFTER_LEN {
+        return Err(fault(FaultKind::InvalidLength));
+    }
+    if record_len > max_record_size - RECORD_LEN_BYTES {
+        return Err(fault(FaultKind::RecordTooLarge));
+    }
+    let version = buf[4];
+    if version != FORMAT_VERSION {
+        return Err(fault(FaultKind::UnsupportedVersion(version)));
+    }
+    let crc = u32::from_be_bytes(buf[5..9].try_into().unwrap());
+    let producer_sequence = u64::from_be_bytes(buf[9..17].try_into().unwrap());
+    let key_len = u32::from_be_bytes(buf[17..21].try_into().unwrap()) as usize;
+    let value_len = u32::from_be_bytes(buf[21..25].try_into().unwrap()) as usize;
+    if key_len == 0 {
+        return Err(fault(FaultKind::EmptyKey));
+    }
+    let expected = RECORD_FIXED_AFTER_LEN
+        .checked_add(key_len)
+        .and_then(|n| n.checked_add(value_len));
+    if expected != Some(record_len) {
+        return Err(fault(FaultKind::InconsistentLengths));
+    }
+    Ok(Header {
+        version,
+        crc,
+        producer_sequence,
+        key_len,
+        value_len,
+        declared_total,
+    })
+}
+
+async fn fill_buf(file: &mut File, buf: &mut [u8]) -> Result<usize, StorageError> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]).await {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(filled)
+}
+
+enum ReadFault {
+    Scan(ScanFault),
+    Io(StorageError),
+}
+
+impl From<ScanFault> for ReadFault {
+    fn from(fault: ScanFault) -> Self {
+        Self::Scan(fault)
+    }
+}
+
+async fn read_raw_record(
+    file: &mut File,
+    max_record_size: usize,
+    last_sequence: &mut Option<u64>,
+) -> Result<Option<ParsedRecord>, ReadFault> {
+    let mut header_buf = [0u8; RECORD_HEADER_BYTES];
+    let n = fill_buf(file, &mut header_buf)
+        .await
+        .map_err(ReadFault::Io)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if n < RECORD_HEADER_BYTES {
+        return Err(ReadFault::Scan(ScanFault {
+            kind: FaultKind::Truncated,
+            byte_offset: 0,
+            declared_total: None,
+        }));
+    }
+    let header = parse_header(&header_buf, max_record_size)?;
+    let body_len = header.key_len + header.value_len;
+    let mut body = vec![0u8; body_len];
+    let n = fill_buf(file, &mut body).await.map_err(ReadFault::Io)?;
+    if n < body_len {
+        return Err(ReadFault::Scan(ScanFault {
+            kind: FaultKind::Truncated,
+            byte_offset: 0,
+            declared_total: Some(header.declared_total),
+        }));
+    }
+    let mut crc_data = Vec::with_capacity(body_len + 16);
+    crc_data.push(header.version);
+    crc_data.extend_from_slice(&header.producer_sequence.to_be_bytes());
+    crc_data.extend_from_slice(&(header.key_len as u32).to_be_bytes());
+    crc_data.extend_from_slice(&(header.value_len as u32).to_be_bytes());
+    crc_data.extend_from_slice(&body);
+    if crc32(&crc_data) != header.crc {
+        return Err(ReadFault::Scan(ScanFault {
+            kind: FaultKind::CrcMismatch,
+            byte_offset: 0,
+            declared_total: Some(header.declared_total),
+        }));
+    }
+    if let Some(prev) = *last_sequence {
+        if header.producer_sequence <= prev {
+            return Err(ReadFault::Scan(ScanFault {
+                kind: FaultKind::NonMonotonicSequence,
+                byte_offset: 0,
+                declared_total: Some(header.declared_total),
+            }));
+        }
+    }
+    *last_sequence = Some(header.producer_sequence);
+    let value = body.split_off(header.key_len);
+    Ok(Some(ParsedRecord {
+        producer_sequence: header.producer_sequence,
+        key: body,
+        value,
+        total_len: header.declared_total,
+    }))
+}
+
+struct SegmentScan {
+    record_count: u64,
+    valid_end: u64,
+    fault: Option<ScanFault>,
+}
+
+async fn scan_segment(
+    path: &Path,
+    max_record_size: usize,
+    last_sequence: &mut Option<u64>,
+) -> Result<SegmentScan, StorageError> {
+    let mut file = File::open(path).await?;
+    let mut scan = SegmentScan {
+        record_count: 0,
+        valid_end: 0,
+        fault: None,
+    };
+    loop {
+        let result = read_raw_record(&mut file, max_record_size, last_sequence).await;
+        match result {
+            Ok(Some(record)) => {
+                scan.record_count += 1;
+                scan.valid_end += record.total_len;
+            }
+            Ok(None) => break,
+            Err(ReadFault::Io(e)) => return Err(e),
+            Err(ReadFault::Scan(mut fault)) => {
+                fault.byte_offset = scan.valid_end;
+                scan.fault = Some(fault);
+                break;
+            }
+        }
+    }
+    Ok(scan)
+}
+
+fn fault_to_error(path: &Path, fault: &ScanFault) -> StorageError {
+    match fault.kind {
+        FaultKind::UnsupportedVersion(found) => StorageError::UnsupportedVersion {
+            path: path.to_path_buf(),
+            byte_offset: fault.byte_offset,
+            found,
+        },
+        kind => StorageError::Corruption {
+            path: path.to_path_buf(),
+            byte_offset: fault.byte_offset,
+            reason: kind.reason(),
+        },
+    }
+}
+
+fn is_torn_tail(fault: &ScanFault, file_len: u64) -> bool {
+    if fault.kind == FaultKind::Truncated {
+        return true;
+    }
+    match fault.declared_total {
+        None => true,
+        Some(total) => fault.byte_offset + total >= file_len,
+    }
+}
+
+async fn list_segment_files(dir: &Path) -> Result<Vec<(LogOffset, PathBuf)>, StorageError> {
+    let mut out = Vec::new();
+    let mut entries = match tokio::fs::read_dir(dir).await {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(out),
+        Err(e) => return Err(e.into()),
+    };
+    while let Some(entry) = entries.next_entry().await? {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(stem) = name.strip_suffix(".seg") else {
+            continue;
+        };
+        let parsed = stem.parse::<u64>().ok().filter(|_| stem.len() == 20);
+        match parsed {
+            Some(base) => out.push((LogOffset(base), path)),
+            None => {
+                return Err(StorageError::Corruption {
+                    path: path.clone(),
+                    byte_offset: 0,
+                    reason: "segment filename does not match {base:020}.seg",
+                })
+            }
+        }
+    }
+    out.sort_by_key(|(base, _)| *base);
+    Ok(out)
+}
+
+fn segment_path(dir: &Path, base: LogOffset) -> PathBuf {
+    dir.join(format!("{:020}.seg", base.0))
+}
+
+async fn created_at(path: &Path) -> SystemTime {
+    match tokio::fs::metadata(path).await {
+        Ok(meta) => meta
+            .created()
+            .or_else(|_| meta.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH),
+        Err(_) => SystemTime::UNIX_EPOCH,
+    }
+}
+
+pub struct SegmentedLog {
+    dir: PathBuf,
+    partition: PartitionId,
+    config: SegmentConfig,
+    segments: Vec<SegmentInfo>,
+    active: Option<File>,
+    end_offset: LogOffset,
+    last_sequence: Option<u64>,
+    recovery: RecoveryReport,
+}
+
+impl SegmentedLog {
+    pub async fn open(
+        root: &Path,
+        partition: PartitionId,
+        config: SegmentConfig,
+    ) -> Result<Self, StorageError> {
+        config.validate()?;
+        let dir = partition.path_in(root);
+        tokio::fs::create_dir_all(&dir).await?;
+        let files = list_segment_files(&dir).await?;
+        let mut segments: Vec<SegmentInfo> = Vec::new();
+        let mut end_offset = LogOffset::ZERO;
+        let mut last_sequence: Option<u64> = None;
+        let mut report = RecoveryReport::default();
+        if files.is_empty() {
+            let path = segment_path(&dir, LogOffset::ZERO);
+            File::create(&path).await?;
+            segments.push(SegmentInfo {
+                base_offset: LogOffset::ZERO,
+                size_bytes: 0,
+                record_count: 0,
+                created_at: created_at(&path).await,
+                path,
+            });
+        } else {
+            let file_count = files.len();
+            for (idx, (base, path)) in files.into_iter().enumerate() {
+                let is_last = idx + 1 == file_count;
+                if base != end_offset {
+                    return Err(StorageError::Corruption {
+                        path: path.clone(),
+                        byte_offset: 0,
+                        reason: "segment base offset does not match preceding record count",
+                    });
+                }
+                let file_len = tokio::fs::metadata(&path).await?.len();
+                let scan = scan_segment(&path, config.max_record_size, &mut last_sequence).await?;
+                let mut size_bytes = scan.valid_end;
+                if let Some(fault) = &scan.fault {
+                    if is_last && is_torn_tail(fault, file_len) {
+                        let truncated = file_len - scan.valid_end;
+                        tokio::fs::OpenOptions::new()
+                            .write(true)
+                            .open(&path)
+                            .await?
+                            .set_len(scan.valid_end)
+                            .await?;
+                        report.torn_tail_truncated_bytes += truncated;
+                    } else {
+                        return Err(fault_to_error(&path, fault));
+                    }
+                } else {
+                    size_bytes = file_len;
+                }
+                end_offset = LogOffset(end_offset.0 + scan.record_count);
+                report.records_recovered += scan.record_count;
+                segments.push(SegmentInfo {
+                    base_offset: base,
+                    size_bytes,
+                    record_count: scan.record_count,
+                    created_at: created_at(&path).await,
+                    path,
+                });
+            }
+        }
+        report.segments = segments.len();
+        let active_path = segments.last().unwrap().path.clone();
+        let active = tokio::fs::OpenOptions::new()
+            .append(true)
+            .open(&active_path)
+            .await?;
+        Ok(Self {
+            dir,
+            partition,
+            config,
+            segments,
+            active: Some(active),
+            end_offset,
+            last_sequence,
+            recovery: report,
+        })
+    }
+
+    pub fn partition(&self) -> PartitionId {
+        self.partition
+    }
+
+    pub fn end_offset(&self) -> LogOffset {
+        self.end_offset
+    }
+
+    pub fn segments(&self) -> &[SegmentInfo] {
+        &self.segments
+    }
+
+    pub fn recovery(&self) -> RecoveryReport {
+        self.recovery
+    }
+
+    async fn rotate(&mut self) -> Result<(), StorageError> {
+        if let Some(mut file) = self.active.take() {
+            file.flush().await?;
+        }
+        let base = self.end_offset;
+        let path = segment_path(&self.dir, base);
+        let file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .await?;
+        self.segments.push(SegmentInfo {
+            base_offset: base,
+            size_bytes: 0,
+            record_count: 0,
+            created_at: SystemTime::now(),
+            path,
+        });
+        self.active = Some(file);
+        Ok(())
+    }
+
+    fn active_expired(&self) -> bool {
+        let Some(max_age) = self.config.max_segment_age else {
+            return false;
+        };
+        let Some(active) = self.segments.last() else {
+            return false;
+        };
+        if active.record_count == 0 {
+            return false;
+        }
+        active
+            .created_at
+            .elapsed()
+            .map(|age| age >= max_age)
+            .unwrap_or(false)
+    }
+
+    pub async fn append(
+        &mut self,
+        producer_sequence: u64,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<LogPosition, StorageError> {
+        if let Some(prev) = self.last_sequence {
+            if producer_sequence <= prev {
+                return Err(StorageError::Corruption {
+                    path: self.dir.clone(),
+                    byte_offset: self.segments.last().map(|s| s.size_bytes).unwrap_or(0),
+                    reason: "producer sequence not strictly increasing within partition",
+                });
+            }
+        }
+        let encoded =
+            encode_record_with_limits(producer_sequence, key, value, self.config.max_record_size)?;
+        let (active_size, active_count) = {
+            let active = self.segments.last().unwrap();
+            (active.size_bytes, active.record_count)
+        };
+        let would_exceed =
+            active_count > 0 && active_size + encoded.len() as u64 > self.config.max_segment_size;
+        if would_exceed || self.active_expired() {
+            self.rotate().await?;
+        }
+        let (segment_base, byte_offset) = {
+            let active = self.segments.last().unwrap();
+            (active.base_offset, active.size_bytes)
+        };
+        let file = self.active.as_mut().unwrap();
+        file.write_all(&encoded).await?;
+        let active = self.segments.last_mut().unwrap();
+        active.size_bytes += encoded.len() as u64;
+        active.record_count += 1;
+        self.last_sequence = Some(producer_sequence);
+        let offset = self.end_offset;
+        self.end_offset = self.end_offset.inc();
+        Ok(LogPosition {
+            offset,
+            segment_base,
+            byte_offset,
+        })
+    }
+}
+
+pub struct LogReader {
+    dir: PathBuf,
+    segments: Vec<SegmentInfo>,
+    segment_idx: usize,
+    file: Option<File>,
+    byte_pos: u64,
+    next_offset: LogOffset,
+    records_left_in_segment: Option<u64>,
+    last_sequence: Option<u64>,
+    max_record_size: usize,
+}
+
+impl LogReader {
+    pub async fn open(
+        root: &Path,
+        partition: PartitionId,
+        config: SegmentConfig,
+        from: LogOffset,
+    ) -> Result<Self, StorageError> {
+        config.validate()?;
+        let dir = partition.path_in(root);
+        let files = list_segment_files(&dir).await?;
+        let mut segments: Vec<SegmentInfo> = Vec::new();
+        let mut cumulative = LogOffset::ZERO;
+        let mut last_sequence: Option<u64> = None;
+        let file_count = files.len();
+        for (idx, (base, path)) in files.into_iter().enumerate() {
+            if base != cumulative {
+                return Err(StorageError::Corruption {
+                    path: path.clone(),
+                    byte_offset: 0,
+                    reason: "segment base offset does not match preceding record count",
+                });
+            }
+            let scan = scan_segment(&path, config.max_record_size, &mut last_sequence).await?;
+            if scan.fault.is_some() && idx + 1 != file_count {
+                return Err(fault_to_error(&path, scan.fault.as_ref().unwrap()));
+            }
+            let size_bytes = tokio::fs::metadata(&path).await?.len();
+            cumulative = LogOffset(cumulative.0 + scan.record_count);
+            segments.push(SegmentInfo {
+                base_offset: base,
+                size_bytes,
+                record_count: scan.record_count,
+                created_at: created_at(&path).await,
+                path,
+            });
+        }
+        if from > cumulative {
+            return Err(StorageError::OffsetOutOfRange {
+                offset: from,
+                end: cumulative,
+            });
+        }
+        let segment_idx = segments
+            .iter()
+            .rposition(|s| s.base_offset <= from)
+            .unwrap_or(0);
+        let mut reader = Self {
+            dir,
+            segments,
+            segment_idx,
+            file: None,
+            byte_pos: 0,
+            next_offset: LogOffset::ZERO,
+            records_left_in_segment: None,
+            last_sequence: None,
+            max_record_size: config.max_record_size,
+        };
+        if reader.segments.is_empty() {
+            return Ok(reader);
+        }
+        reader.open_segment(segment_idx).await?;
+        reader.next_offset = reader.segments[segment_idx].base_offset;
+        let mut skip_seq: Option<u64> = None;
+        while reader.next_offset < from {
+            let file = reader.file.as_mut().unwrap();
+            match read_raw_record(file, reader.max_record_size, &mut skip_seq).await {
+                Ok(Some(record)) => {
+                    reader.byte_pos += record.total_len;
+                    reader.next_offset = reader.next_offset.inc();
+                    if let Some(left) = &mut reader.records_left_in_segment {
+                        *left = left.saturating_sub(1);
+                    }
+                }
+                Ok(None) => {
+                    return Err(StorageError::OffsetOutOfRange {
+                        offset: from,
+                        end: reader.next_offset,
+                    });
+                }
+                Err(ReadFault::Io(e)) => return Err(e),
+                Err(ReadFault::Scan(_)) => {
+                    return Err(StorageError::OffsetOutOfRange {
+                        offset: from,
+                        end: reader.next_offset,
+                    });
+                }
+            }
+        }
+        reader.last_sequence = skip_seq;
+        Ok(reader)
+    }
+
+    async fn open_segment(&mut self, idx: usize) -> Result<(), StorageError> {
+        let info = &self.segments[idx];
+        self.file = Some(File::open(&info.path).await?);
+        self.byte_pos = 0;
+        self.records_left_in_segment = Some(info.record_count);
+        Ok(())
+    }
+
+    async fn advance_segment(&mut self) -> Result<bool, StorageError> {
+        if self.segment_idx + 1 < self.segments.len() {
+            self.segment_idx += 1;
+            if self.segments[self.segment_idx].base_offset != self.next_offset {
+                return Err(StorageError::Corruption {
+                    path: self.segments[self.segment_idx].path.clone(),
+                    byte_offset: 0,
+                    reason: "segment base offset does not match reader position",
+                });
+            }
+            self.open_segment(self.segment_idx).await?;
+            return Ok(true);
+        }
+        let files = list_segment_files(&self.dir).await?;
+        let current_base = self.segments.get(self.segment_idx).map(|s| s.base_offset);
+        let next_file = files
+            .iter()
+            .find(|(base, _)| Some(*base) > current_base)
+            .cloned();
+        let Some((base, path)) = next_file else {
+            return Ok(false);
+        };
+        if base != self.next_offset {
+            return Err(StorageError::Corruption {
+                path,
+                byte_offset: 0,
+                reason: "segment base offset does not match reader position",
+            });
+        }
+        self.segments.push(SegmentInfo {
+            base_offset: base,
+            size_bytes: 0,
+            record_count: 0,
+            created_at: created_at(&path).await,
+            path: path.clone(),
+        });
+        self.segment_idx = self.segments.len() - 1;
+        self.file = Some(File::open(&path).await?);
+        self.byte_pos = 0;
+        self.records_left_in_segment = None;
+        Ok(true)
+    }
+
+    pub fn next_offset(&self) -> LogOffset {
+        self.next_offset
+    }
+
+    pub async fn next_record(&mut self) -> Result<Option<StoredRecord>, StorageError> {
+        if self.segments.is_empty() {
+            let files = list_segment_files(&self.dir).await?;
+            if let Some((base, path)) = files.into_iter().next() {
+                if base != self.next_offset {
+                    return Err(StorageError::Corruption {
+                        path,
+                        byte_offset: 0,
+                        reason: "first segment base offset is not zero",
+                    });
+                }
+                self.segments.push(SegmentInfo {
+                    base_offset: base,
+                    size_bytes: 0,
+                    record_count: 0,
+                    created_at: created_at(&path).await,
+                    path: path.clone(),
+                });
+                self.segment_idx = 0;
+                self.file = Some(File::open(&path).await?);
+                self.byte_pos = 0;
+                self.records_left_in_segment = None;
+            } else {
+                return Ok(None);
+            }
+        }
+        loop {
+            if self.file.is_none() {
+                self.open_segment(self.segment_idx).await?;
+            }
+            if self.records_left_in_segment == Some(0) {
+                if self.advance_segment().await? {
+                    continue;
+                }
+                self.records_left_in_segment = None;
+            }
+            let start = self.byte_pos;
+            let result = {
+                let file = self.file.as_mut().unwrap();
+                read_raw_record(file, self.max_record_size, &mut self.last_sequence).await
+            };
+            match result {
+                Ok(Some(record)) => {
+                    self.byte_pos += record.total_len;
+                    if let Some(left) = &mut self.records_left_in_segment {
+                        *left = left.saturating_sub(1);
+                    }
+                    let offset = self.next_offset;
+                    self.next_offset = self.next_offset.inc();
+                    return Ok(Some(StoredRecord {
+                        offset,
+                        producer_sequence: record.producer_sequence,
+                        key: record.key,
+                        value: record.value,
+                    }));
+                }
+                Ok(None) => {
+                    if self.advance_segment().await? {
+                        continue;
+                    }
+                    return Ok(None);
+                }
+                Err(ReadFault::Io(e)) => return Err(e),
+                Err(ReadFault::Scan(mut fault)) => {
+                    fault.byte_offset = start;
+                    if fault.kind == FaultKind::Truncated {
+                        let file = self.file.as_mut().unwrap();
+                        file.seek(SeekFrom::Start(start)).await?;
+                        return Ok(None);
+                    }
+                    let path = self.segments[self.segment_idx].path.clone();
+                    return Err(fault_to_error(&path, &fault));
+                }
+            }
+        }
+    }
+}
