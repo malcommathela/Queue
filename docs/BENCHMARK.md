@@ -43,20 +43,22 @@ iterations per case (13 for c64).
 
 | Case | rec/s | MB/s | p50 | p95 | p99 | dup_ok |
 |---|---:|---:|---:|---:|---:|---|
-| v2/c1/256B | 64 | 0.02 | 15.6 ms | 16.4 ms | 16.9 ms | 1 |
-| v2/c4/256B | 257 | 0.07 | 15.6 ms | 16.5 ms | 17.0 ms | 1 |
-| v2/c16/256B | 1,025 | 0.26 | 15.6 ms | 16.7 ms | 17.2 ms | 1 |
-| v2/c64/256B | 4,877 | 1.25 | 10.7 ms | 24.8 ms | 27.0 ms | 1 |
-| v2/c4/1KiB | 256 | 0.26 | 15.6 ms | 16.5 ms | 17.5 ms | 1 |
-| v2/c4/4KiB | 256 | 1.05 | 15.6 ms | 16.5 ms | 17.1 ms | 1 |
-| v2/c4/card1 | 257 | 0.07 | 15.5 ms | 16.5 ms | 17.1 ms | 1 |
-| v2/c4/card4096 | 255 | 0.07 | 15.6 ms | 16.8 ms | 20.3 ms | 1 |
-| v2/c4/hot | 257 | 0.07 | 15.6 ms | 16.5 ms | 17.5 ms | 1 |
-| v2/c4/skewed | 257 | 0.07 | 15.6 ms | 16.5 ms | 16.9 ms | 1 |
+| v2/c1/256B | 64 | 0.02 | 15.6 ms | 16.5 ms | 17.1 ms | 1 |
+| v2/c4/256B | 261 | 0.07 | 15.5 ms | 16.5 ms | 17.2 ms | 1 |
+| v2/c16/256B | 1,051 | 0.27 | 15.5 ms | 16.6 ms | 20.6 ms | 1 |
+| v2/c64/256B | 5,197 | 1.33 | 9.2 ms | 22.9 ms | 27.1 ms | 1 |
+| v2/c4/1KiB | 259 | 0.27 | 15.5 ms | 16.5 ms | 17.0 ms | 1 |
+| v2/c4/4KiB | 265 | 1.08 | 15.5 ms | 16.5 ms | 17.1 ms | 1 |
+| v2/c4/card1 | 265 | 0.07 | 15.5 ms | 16.5 ms | 17.0 ms | 1 |
+| v2/c4/card4096 | 269 | 0.07 | 15.5 ms | 16.4 ms | 17.2 ms | 1 |
+| v2/c4/hot | 266 | 0.07 | 15.5 ms | 16.5 ms | 17.0 ms | 1 |
+| v2/c4/skewed | 267 | 0.07 | 15.5 ms | 16.5 ms | 17.0 ms | 1 |
 
-(Corrected run: normal latencies exclude duplicate-retry time; the
-previous run's c64 p50 of 11.9 ms included 64 inflated seq-0 samples,
-now recorded separately as `dup_retry_*` ≈ 2.2 ms at c64.)
+(Corrected run, re-measured after rebasing onto merged Phase 1:
+normal latencies exclude duplicate-retry time; duplicate-retry p50
+≈ 0.11–0.46 ms at c1–c16, ≈1.7 ms at c64. The bench now drives the
+supervised dispatcher with the shared `PipelineHealth` admission gate,
+i.e. the exact production `main` path.)
 
 Broker config in the bench: 4 lanes, lane channel capacity 256, reorder
 capacity 4096, completion capacity 512, commit `max_batch=64`,
@@ -81,11 +83,11 @@ contention.
 
 | Case | lane append | lane sync | completion-collect | journal sync | dedup sync |
 |---|---:|---:|---:|---:|---:|
-| v2/c1/256B | 21 | 1,032 | 11,776 | 1,258 | 1,095 |
-| v2/c4/256B | 73 | 1,150 | 11,544 | 1,281 | 1,106 |
-| v2/c16/256B | 482 | 1,088 | 10,832 | 1,279 | 1,097 |
-| v2/c64/256B | 941 | 987 | 5,374 | 964 | 892 |
-| v2/c4/4KiB | 152 | 964 | 12,098 | 1,078 | 925 |
+| v2/c1/256B | 16 | 860 | 12,406 | 1,130 | 911 |
+| v2/c4/256B | 39 | 1,038 | 12,029 | 993 | 880 |
+| v2/c16/256B | 246 | 978 | 10,909 | 1,022 | 930 |
+| v2/c64/256B | 754 | 903 | 4,521 | 803 | 742 |
+| v2/c4/4KiB | 102 | 1,251 | 11,048 | 1,220 | 1,045 |
 
 (v2/c4/1KiB, card1, card4096, hot, skewed are within ~±10% of the c4/256B
 row on every stage — payload size, cardinality, and distribution do not
