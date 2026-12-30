@@ -31,9 +31,13 @@ async fn run_lane(
     start_offset: LogOffset,
     mut rx: mpsc::Receiver<SequencedMessage>,
     completion_tx: mpsc::Sender<CompletionEvent>,
+    metrics: Option<Arc<crate::metrics::Metrics>>,
 ) -> Result<LaneOutcome, StorageError> {
     while let Some(first) = rx.recv().await {
         let mut batch: Vec<(SequencedMessage, LogOffset)> = Vec::with_capacity(LANE_APPEND_BATCH);
+        // Stage timing (Phase 2, #13): only when metrics attached; one
+        // Instant per lane batch, not per record.
+        let append_t0 = metrics.as_ref().map(|_| tokio::time::Instant::now());
         let position = log.append(first.sequence, &first.key, &first.value).await?;
         batch.push((first, position.offset));
         while batch.len() < LANE_APPEND_BATCH {
@@ -47,9 +51,17 @@ async fn run_lane(
                 Err(_) => break,
             }
         }
+        if let (Some(m), Some(t0)) = (&metrics, append_t0) {
+            m.stage_observe(&m.lane_append_ns, &m.lane_append_samples, t0.elapsed());
+            m.observe_lane_batch(batch.len());
+        }
         // One sync covers every append above; completions are published only
         // after it returns, preserving append → sync → complete ordering.
+        let sync_t0 = metrics.as_ref().map(|_| tokio::time::Instant::now());
         log.sync_active().await?;
+        if let (Some(m), Some(t0)) = (&metrics, sync_t0) {
+            m.stage_observe(&m.lane_sync_ns, &m.lane_sync_samples, t0.elapsed());
+        }
         for (record, offset) in batch {
             let event = CompletionEvent {
                 sequence: record.sequence,
@@ -423,9 +435,15 @@ pub fn spawn_dispatcher_v2_supervised(
                 let (tx, rx) = mpsc::channel::<SequencedMessage>(config.lane_capacity);
                 lane_txs.push(tx);
                 let lane_completion_tx = completion_tx.clone();
-                let lane_handle: JoinHandle<Result<LaneOutcome, StorageError>> = tokio::spawn(
-                    run_lane(log, partition, start_offset, rx, lane_completion_tx),
-                );
+                let lane_handle: JoinHandle<Result<LaneOutcome, StorageError>> =
+                    tokio::spawn(run_lane(
+                        log,
+                        partition,
+                        start_offset,
+                        rx,
+                        lane_completion_tx,
+                        config.metrics.clone(),
+                    ));
                 lane_handles.push(lane_handle);
             }
             drop(completion_tx);
@@ -438,8 +456,19 @@ pub fn spawn_dispatcher_v2_supervised(
             let coordinator_handle = tokio::spawn(async move {
                 let mut retired_total: u64 = 0;
                 while let Some(first) = completion_rx.recv().await {
+                    // completion-channel wait sample (per batch, metrics-gated)
+                    let wait_t0 = coordinator_metrics
+                        .as_ref()
+                        .map(|_| tokio::time::Instant::now());
                     let (events, _closed) =
                         collect_commit_batch(&commit_config, Some(first), &mut completion_rx).await;
+                    if let (Some(m), Some(t0)) = (&coordinator_metrics, wait_t0) {
+                        m.stage_observe(
+                            &m.completion_channel_wait_ns,
+                            &m.completion_channel_wait_samples,
+                            t0.elapsed(),
+                        );
+                    }
                     for event in events {
                         lock_buffer(&coordinator_buffer).complete(event)?;
                     }
@@ -455,7 +484,18 @@ pub fn spawn_dispatcher_v2_supervised(
                     if !retired_now.is_empty() {
                         // 1) durable commit of the records themselves
                         let entries: Vec<_> = retired_now.iter().map(JournalEntry::from).collect();
+                        let jt0 = coordinator_metrics
+                            .as_ref()
+                            .map(|_| tokio::time::Instant::now());
                         journal.append_batch(&entries).await?;
+                        if let (Some(m), Some(t0)) = (&coordinator_metrics, jt0) {
+                            m.stage_observe(
+                                &m.journal_sync_ns,
+                                &m.journal_sync_samples,
+                                t0.elapsed(),
+                            );
+                            m.observe_journal_batch(retired_now.len());
+                        }
                         // 2) durable dedup mappings for the whole batch (one sync)
                         //    before any ack leaves
                         {
@@ -465,7 +505,19 @@ pub fn spawn_dispatcher_v2_supervised(
                                     one.producer.map(|(pid, pseq)| (pid, pseq, one.sequence))
                                 })
                                 .collect();
+                            let dt0 = coordinator_metrics
+                                .as_ref()
+                                .map(|_| tokio::time::Instant::now());
                             coordinator_dedup.lock().await.record_batch(&batch).await?;
+                            if let (Some(m), Some(t0)) = (&coordinator_metrics, dt0) {
+                                if !batch.is_empty() {
+                                    m.stage_observe(
+                                        &m.dedup_sync_ns,
+                                        &m.dedup_sync_samples,
+                                        t0.elapsed(),
+                                    );
+                                }
+                            }
                         }
                         if let Some(metrics) = &coordinator_metrics {
                             metrics.inc(&metrics.journal_batches);
@@ -692,9 +744,15 @@ fn spawn_pipeline(
                 let (tx, rx) = mpsc::channel::<SequencedMessage>(config.lane_capacity);
                 lane_txs.push(tx);
                 let lane_completion_tx = completion_tx.clone();
-                let lane_handle: JoinHandle<Result<LaneOutcome, StorageError>> = tokio::spawn(
-                    run_lane(log, partition, start_offset, rx, lane_completion_tx),
-                );
+                let lane_handle: JoinHandle<Result<LaneOutcome, StorageError>> =
+                    tokio::spawn(run_lane(
+                        log,
+                        partition,
+                        start_offset,
+                        rx,
+                        lane_completion_tx,
+                        config.metrics.clone(),
+                    ));
                 lane_handles.push(lane_handle);
             }
             drop(completion_tx);
@@ -706,8 +764,18 @@ fn spawn_pipeline(
             let coordinator_handle = tokio::spawn(async move {
                 let mut retired_total: u64 = 0;
                 while let Some(first) = completion_rx.recv().await {
+                    let wait_t0 = coordinator_metrics
+                        .as_ref()
+                        .map(|_| tokio::time::Instant::now());
                     let (events, _closed) =
                         collect_commit_batch(&commit_config, Some(first), &mut completion_rx).await;
+                    if let (Some(m), Some(t0)) = (&coordinator_metrics, wait_t0) {
+                        m.stage_observe(
+                            &m.completion_channel_wait_ns,
+                            &m.completion_channel_wait_samples,
+                            t0.elapsed(),
+                        );
+                    }
                     for event in events {
                         let mut guard = lock_buffer(&coordinator_buffer);
                         guard.complete(event)?;
@@ -723,7 +791,18 @@ fn spawn_pipeline(
                     }
                     if !retired_now.is_empty() {
                         let entries: Vec<_> = retired_now.iter().map(JournalEntry::from).collect();
+                        let jt0 = coordinator_metrics
+                            .as_ref()
+                            .map(|_| tokio::time::Instant::now());
                         journal.append_batch(&entries).await?;
+                        if let (Some(m), Some(t0)) = (&coordinator_metrics, jt0) {
+                            m.stage_observe(
+                                &m.journal_sync_ns,
+                                &m.journal_sync_samples,
+                                t0.elapsed(),
+                            );
+                            m.observe_journal_batch(retired_now.len());
+                        }
                         if let Some(metrics) = &coordinator_metrics {
                             metrics.inc(&metrics.journal_batches);
                             for _ in &retired_now {
