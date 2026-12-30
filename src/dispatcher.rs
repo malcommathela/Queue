@@ -1,17 +1,20 @@
 use crate::consumer::InMemoryVisibility;
 use crate::frame::RawMessage;
+use crate::reorder::{Completion, CompletionEvent, ReorderBuffer, ReorderError};
 use crate::storage::{
     recover_next_sequence, LogOffset, PartitionId, SegmentConfig, SegmentedLog, StorageError,
 };
+use std::fmt;
 use std::io;
 use std::path::PathBuf;
-use std::sync::Arc;
-use tokio::sync::mpsc;
+use std::sync::{Arc, Mutex, MutexGuard};
+use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinHandle;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SequencedMessage {
     pub sequence: u64,
+    pub generation: u64,
     pub key: Vec<u8>,
     pub value: Vec<u8>,
 }
@@ -23,12 +26,43 @@ pub struct LaneOutcome {
     pub records_appended: u64,
 }
 
+#[derive(Debug)]
+pub enum DispatchError {
+    Storage(StorageError),
+    Reorder(ReorderError),
+}
+
+impl fmt::Display for DispatchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Storage(e) => write!(f, "{e}"),
+            Self::Reorder(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for DispatchError {}
+
+impl From<StorageError> for DispatchError {
+    fn from(error: StorageError) -> Self {
+        Self::Storage(error)
+    }
+}
+
+impl From<ReorderError> for DispatchError {
+    fn from(error: ReorderError) -> Self {
+        Self::Reorder(error)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DispatcherConfig {
     pub lane_count: usize,
     pub lane_capacity: usize,
     pub storage_root: PathBuf,
     pub segment_config: SegmentConfig,
+    pub reorder_capacity: usize,
+    pub completion_capacity: usize,
 }
 
 impl Default for DispatcherConfig {
@@ -38,6 +72,8 @@ impl Default for DispatcherConfig {
             lane_capacity: 256,
             storage_root: PathBuf::from("data"),
             segment_config: SegmentConfig::default(),
+            reorder_capacity: 1024,
+            completion_capacity: 256,
         }
     }
 }
@@ -47,6 +83,11 @@ impl DispatcherConfig {
         if self.lane_count == 0 || self.lane_capacity == 0 {
             return Err(StorageError::InvalidConfig(
                 "lane_count and lane_capacity must be non-zero",
+            ));
+        }
+        if self.reorder_capacity == 0 || self.completion_capacity == 0 {
+            return Err(StorageError::InvalidConfig(
+                "reorder_capacity and completion_capacity must be non-zero",
             ));
         }
         self.segment_config.validate()
@@ -64,14 +105,22 @@ pub fn lane_for_key(key: &[u8], lane_count: usize) -> usize {
     (hash % lane_count as u64) as usize
 }
 
+fn lock_buffer(buffer: &Mutex<ReorderBuffer>) -> MutexGuard<'_, ReorderBuffer> {
+    buffer
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 pub fn spawn_dispatcher(
     mut ingress_rx: mpsc::Receiver<RawMessage>,
     config: DispatcherConfig,
     visibility: Arc<InMemoryVisibility>,
-) -> io::Result<JoinHandle<Result<Vec<LaneOutcome>, StorageError>>> {
+) -> io::Result<JoinHandle<Result<Vec<LaneOutcome>, DispatchError>>> {
     config
         .validate()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+    let (completion_tx, mut completion_rx) =
+        mpsc::channel::<CompletionEvent>(config.completion_capacity);
     let mut lane_txs = Vec::with_capacity(config.lane_count);
     let mut lane_handles = Vec::with_capacity(config.lane_count);
     for lane in 0..config.lane_count {
@@ -81,7 +130,8 @@ pub fn spawn_dispatcher(
         let storage_root = config.storage_root.clone();
         let segment_config = config.segment_config;
         let lane_visibility = visibility.clone();
-        lane_handles.push(tokio::spawn(async move {
+        let lane_completion_tx = completion_tx.clone();
+        let lane_handle: JoinHandle<Result<LaneOutcome, StorageError>> = tokio::spawn(async move {
             let mut log = SegmentedLog::open(&storage_root, partition, segment_config).await?;
             lane_visibility.advance(partition, log.end_offset());
             let start_offset = log.end_offset();
@@ -89,38 +139,117 @@ pub fn spawn_dispatcher(
                 let position = log
                     .append(record.sequence, &record.key, &record.value)
                     .await?;
-                lane_visibility.advance(partition, position.offset.inc());
+                let event = CompletionEvent {
+                    sequence: record.sequence,
+                    generation: record.generation,
+                    completion: Completion {
+                        partition,
+                        visible_end: position.offset.inc(),
+                    },
+                };
+                lane_completion_tx
+                    .send(event)
+                    .await
+                    .map_err(|_| StorageError::Io(io::Error::other("completion channel closed")))?;
             }
             Ok(LaneOutcome {
                 partition,
                 end_offset: log.end_offset(),
                 records_appended: log.end_offset().0.saturating_sub(start_offset.0),
             })
-        }));
+        });
+        lane_handles.push(lane_handle);
     }
+    drop(completion_tx);
     let scan_root = config.storage_root.clone();
     let scan_lane_count = config.lane_count;
     let scan_config = config.segment_config;
+    let reorder_capacity = config.reorder_capacity;
     Ok(tokio::spawn(async move {
-        let mut first_error: Option<StorageError> = None;
+        let mut first_error: Option<DispatchError> = None;
         let mut sequence: u64 = 0;
         match recover_next_sequence(&scan_root, scan_lane_count, scan_config).await {
             Ok(next) => sequence = next,
-            Err(e) => first_error = Some(e),
+            Err(e) => first_error = Some(e.into()),
         }
+        let buffer = match ReorderBuffer::new(reorder_capacity, sequence) {
+            Ok(buffer) => Arc::new(Mutex::new(buffer)),
+            Err(e) => {
+                if first_error.is_none() {
+                    first_error = Some(e.into());
+                }
+                Arc::new(Mutex::new(ReorderBuffer::new(1, 0).unwrap()))
+            }
+        };
+        let retire_notify = Arc::new(Notify::new());
+        let coordinator_handle = if first_error.is_none() {
+            let coordinator_buffer = buffer.clone();
+            let coordinator_notify = retire_notify.clone();
+            let coordinator_visibility = visibility.clone();
+            Some(tokio::spawn(async move {
+                let mut retired: u64 = 0;
+                while let Some(event) = completion_rx.recv().await {
+                    {
+                        let mut guard = lock_buffer(&coordinator_buffer);
+                        guard.complete(event.sequence, event.generation, event.completion)?;
+                    }
+                    loop {
+                        let next = {
+                            let mut guard = lock_buffer(&coordinator_buffer);
+                            guard.retire_next()
+                        };
+                        let Some(retired_one) = next else { break };
+                        coordinator_visibility.advance(
+                            retired_one.completion.partition,
+                            retired_one.completion.visible_end,
+                        );
+                        retired += 1;
+                    }
+                    coordinator_notify.notify_waiters();
+                }
+                loop {
+                    let next = {
+                        let mut guard = lock_buffer(&coordinator_buffer);
+                        guard.retire_next()
+                    };
+                    let Some(retired_one) = next else { break };
+                    coordinator_visibility.advance(
+                        retired_one.completion.partition,
+                        retired_one.completion.visible_end,
+                    );
+                    retired += 1;
+                }
+                lock_buffer(&coordinator_buffer).finish()?;
+                Ok::<u64, ReorderError>(retired)
+            }))
+        } else {
+            None
+        };
         if first_error.is_none() {
-            while let Some(message) = ingress_rx.recv().await {
+            'ingress: while let Some(message) = ingress_rx.recv().await {
                 let lane = lane_for_key(&message.key, lane_txs.len());
                 let current = sequence;
-                match sequence.checked_add(1) {
-                    Some(next) => sequence = next,
-                    None => {
-                        first_error = Some(StorageError::SequenceExhausted);
-                        break;
+                let generation = loop {
+                    let notified = retire_notify.notified();
+                    tokio::pin!(notified);
+                    let admission = lock_buffer(&buffer).try_admit(current);
+                    match admission {
+                        Ok(admission) => break admission.generation,
+                        Err(ReorderError::WindowFull { .. }) => {
+                            notified.await;
+                        }
+                        Err(e) => {
+                            first_error = Some(e.into());
+                            break 'ingress;
+                        }
                     }
+                };
+                if let Some(next) = current.checked_add(1) {
+                    sequence = next;
                 }
                 let sequenced = SequencedMessage {
                     sequence: current,
+                    generation,
                     key: message.key,
                     value: message.value,
                 };
@@ -136,12 +265,29 @@ pub fn spawn_dispatcher(
                 Ok(Ok(outcome)) => outcomes.push(outcome),
                 Ok(Err(e)) => {
                     if first_error.is_none() {
-                        first_error = Some(e);
+                        first_error = Some(e.into());
                     }
                 }
                 Err(e) => {
                     if first_error.is_none() {
-                        first_error = Some(StorageError::Io(io::Error::other(e.to_string())));
+                        first_error =
+                            Some(StorageError::Io(io::Error::other(e.to_string())).into());
+                    }
+                }
+            }
+        }
+        if let Some(handle) = coordinator_handle {
+            match handle.await {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => {
+                    if first_error.is_none() {
+                        first_error = Some(e.into());
+                    }
+                }
+                Err(e) => {
+                    if first_error.is_none() {
+                        first_error =
+                            Some(StorageError::Io(io::Error::other(e.to_string())).into());
                     }
                 }
             }

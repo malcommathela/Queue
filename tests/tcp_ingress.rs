@@ -1,5 +1,5 @@
 use chronos_mq::consumer::InMemoryVisibility;
-use chronos_mq::dispatcher::{spawn_dispatcher, DispatcherConfig, LaneOutcome};
+use chronos_mq::dispatcher::{spawn_dispatcher, DispatchError, DispatcherConfig, LaneOutcome};
 use chronos_mq::frame::{encode_frame, encode_frame_with_limits, FrameLimits, RawMessage};
 use chronos_mq::server::run_server;
 use chronos_mq::storage::{LogOffset, LogReader, SegmentConfig, StoredRecord};
@@ -57,7 +57,7 @@ struct FullPipeline {
     shutdown_tx: watch::Sender<bool>,
     ingress_tx: Option<mpsc::Sender<RawMessage>>,
     server_handle: JoinHandle<std::io::Result<()>>,
-    dispatcher_handle: JoinHandle<Result<Vec<LaneOutcome>, chronos_mq::storage::StorageError>>,
+    dispatcher_handle: JoinHandle<Result<Vec<LaneOutcome>, DispatchError>>,
     storage_root: PathBuf,
     segment_config: SegmentConfig,
 }
@@ -342,6 +342,8 @@ async fn concurrent_clients_preserve_per_key_order_and_contiguous_sequences() {
                 max_segment_age: None,
                 max_record_size: 8192,
             },
+            reorder_capacity: 64,
+            completion_capacity: 64,
         },
         FrameLimits::default(),
     )
