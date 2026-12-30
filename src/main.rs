@@ -1,4 +1,4 @@
-use chronos_mq::consumer::InMemoryVisibility;
+use chronos_mq::commit::DurableVisibility;
 use chronos_mq::dispatcher::{spawn_dispatcher, DispatcherConfig, DEFAULT_INGRESS_CAPACITY};
 use chronos_mq::frame::FrameLimits;
 use chronos_mq::server::run_server;
@@ -29,7 +29,7 @@ async fn main() -> io::Result<()> {
         storage_root,
         ..DispatcherConfig::default()
     };
-    let dispatcher = spawn_dispatcher(ingress_rx, config, Arc::new(InMemoryVisibility::new()))?;
+    let dispatcher = spawn_dispatcher(ingress_rx, config, Arc::new(DurableVisibility::new()))?;
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     tokio::select! {
         result = run_server(listener, ingress_tx, FrameLimits::default(), shutdown_rx) => result?,

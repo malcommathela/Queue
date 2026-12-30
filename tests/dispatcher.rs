@@ -1,7 +1,12 @@
-use chronos_mq::consumer::{GroupId, GroupReader, InMemoryVisibility, VisibilityBoundary};
-use chronos_mq::dispatcher::{lane_for_key, spawn_dispatcher, DispatcherConfig};
+use chronos_mq::commit::{CommitConfig, DurableVisibility, JournalEntry, ENTRY_BYTES};
+use chronos_mq::consumer::{GroupId, GroupReader, VisibilityBoundary};
+use chronos_mq::dispatcher::{
+    lane_for_key, spawn_dispatcher, spawn_dispatcher_with_acks, DispatcherConfig,
+};
 use chronos_mq::frame::RawMessage;
-use chronos_mq::storage::{LogOffset, LogReader, PartitionId, SegmentConfig, StoredRecord};
+use chronos_mq::storage::{
+    LogOffset, LogReader, PartitionId, SegmentConfig, SegmentedLog, StoredRecord,
+};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -61,8 +66,9 @@ fn zero_lanes_rejected() {
             segment_config: SegmentConfig::default(),
             reorder_capacity: 4,
             completion_capacity: 4,
+            commit: CommitConfig::default(),
         },
-        Arc::new(InMemoryVisibility::new()),
+        Arc::new(DurableVisibility::new()),
     )
     .is_err());
     let (_tx, rx) = mpsc::channel(1);
@@ -75,8 +81,9 @@ fn zero_lanes_rejected() {
             segment_config: SegmentConfig::default(),
             reorder_capacity: 4,
             completion_capacity: 4,
+            commit: CommitConfig::default(),
         },
-        Arc::new(InMemoryVisibility::new()),
+        Arc::new(DurableVisibility::new()),
     )
     .is_err());
 }
@@ -85,7 +92,7 @@ fn zero_lanes_rejected() {
 async fn sequences_are_contiguous_and_per_key_order_preserved_in_storage() {
     let root = temp_root("sequences");
     let (tx, rx) = mpsc::channel(64);
-    let visibility = Arc::new(InMemoryVisibility::new());
+    let visibility = Arc::new(DurableVisibility::new());
     let handle = spawn_dispatcher(
         rx,
         DispatcherConfig {
@@ -99,6 +106,7 @@ async fn sequences_are_contiguous_and_per_key_order_preserved_in_storage() {
             },
             reorder_capacity: 4,
             completion_capacity: 4,
+            commit: CommitConfig::default(),
         },
         visibility.clone(),
     )
@@ -174,12 +182,13 @@ fn test_config(root: PathBuf) -> DispatcherConfig {
         },
         reorder_capacity: 2,
         completion_capacity: 4,
+        commit: CommitConfig::default(),
     }
 }
 
 async fn run_dispatcher_with(
     root: PathBuf,
-    visibility: Arc<InMemoryVisibility>,
+    visibility: Arc<DurableVisibility>,
     messages: Vec<RawMessage>,
 ) -> Vec<chronos_mq::dispatcher::LaneOutcome> {
     let (tx, rx) = mpsc::channel(64);
@@ -206,14 +215,14 @@ async fn restart_recovers_visibility_sequences_and_readability() {
         })
         .collect();
     let outcomes1 =
-        run_dispatcher_with(root.clone(), Arc::new(InMemoryVisibility::new()), messages).await;
+        run_dispatcher_with(root.clone(), Arc::new(DurableVisibility::new()), messages).await;
     assert_eq!(outcomes1.iter().map(|o| o.records_appended).sum::<u64>(), 6);
     let mut lanes1: Vec<Vec<StoredRecord>> = Vec::new();
     for lane in 0..4u32 {
         lanes1.push(read_lane(&root, lane).await);
     }
 
-    let visibility2 = Arc::new(InMemoryVisibility::new());
+    let visibility2 = Arc::new(DurableVisibility::new());
     let outcomes2 = run_dispatcher_with(root.clone(), visibility2.clone(), Vec::new()).await;
     assert_eq!(outcomes2.iter().map(|o| o.records_appended).sum::<u64>(), 0);
     for (lane_idx, outcome) in outcomes2.iter().enumerate() {
@@ -251,7 +260,7 @@ async fn restart_recovers_visibility_sequences_and_readability() {
             value: i.to_be_bytes().to_vec(),
         })
         .collect();
-    let visibility3 = Arc::new(InMemoryVisibility::new());
+    let visibility3 = Arc::new(DurableVisibility::new());
     let outcomes3 = run_dispatcher_with(root.clone(), visibility3, more).await;
     assert_eq!(outcomes3.iter().map(|o| o.records_appended).sum::<u64>(), 4);
     let mut sequences: Vec<u64> = Vec::new();
@@ -266,6 +275,160 @@ async fn restart_recovers_visibility_sequences_and_readability() {
 }
 
 #[tokio::test]
+async fn acked_records_survive_restart_and_sequences_continue() {
+    let root = temp_root("acked-restart");
+    let seg_config = SegmentConfig {
+        max_segment_size: 4096,
+        max_segment_age: None,
+        max_record_size: 8192,
+    };
+    let visibility = Arc::new(DurableVisibility::new());
+    let (ack_tx, mut ack_rx) = mpsc::channel(16);
+    let (tx, rx) = mpsc::channel(16);
+    let handle =
+        spawn_dispatcher_with_acks(rx, test_config(root.clone()), visibility, ack_tx).unwrap();
+    for i in 0..3u32 {
+        tx.send(RawMessage {
+            key: format!("ack-{i}").into_bytes(),
+            value: vec![i as u8],
+        })
+        .await
+        .unwrap();
+    }
+    for expected in 0..3u64 {
+        let ack = tokio::time::timeout(std::time::Duration::from_secs(5), ack_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ack.sequence, expected);
+    }
+    drop(tx);
+    handle.await.unwrap().unwrap();
+
+    let visibility2 = Arc::new(DurableVisibility::new());
+    run_dispatcher_with(root.clone(), visibility2.clone(), Vec::new()).await;
+    assert_eq!(visibility2.watermark(), Some(2));
+    let mut seen: Vec<u64> = Vec::new();
+    for lane in 0..4u32 {
+        let mut reader = GroupReader::open(
+            &root,
+            GroupId::new("ack-check").unwrap(),
+            PartitionId(lane),
+            visibility2.clone(),
+            seg_config,
+        )
+        .await
+        .unwrap();
+        while let Some(record) = reader.next_record().await.unwrap() {
+            seen.push(record.producer_sequence);
+        }
+    }
+    seen.sort_unstable();
+    assert_eq!(seen, vec![0, 1, 2]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn uncommitted_lane_records_are_discarded_on_recovery() {
+    let root = temp_root("orphan-records");
+    let key = b"orphan-key";
+    let partition = PartitionId(lane_for_key(key, 4) as u32);
+    let seg_config = SegmentConfig {
+        max_segment_size: 4096,
+        max_segment_age: None,
+        max_record_size: 8192,
+    };
+    {
+        let mut log = SegmentedLog::open(&root, partition, seg_config)
+            .await
+            .unwrap();
+        log.append(0, key, b"orphan").await.unwrap();
+        log.sync_active().await.unwrap();
+    }
+    let visibility = Arc::new(DurableVisibility::new());
+    run_dispatcher_with(root.clone(), visibility.clone(), Vec::new()).await;
+    assert_eq!(visibility.visible_end(partition), LogOffset::ZERO);
+    let records = read_lane(&root, partition.0).await;
+    assert!(
+        records.is_empty(),
+        "orphan synced-but-unjournaled records must be truncated"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn journal_referencing_missing_lane_data_fails_startup() {
+    let root = temp_root("journal-beyond-lane");
+    {
+        let bytes = chronos_mq::commit::encode_entry(&JournalEntry {
+            sequence: 0,
+            partition: PartitionId(0),
+            offset: LogOffset(5),
+            visible_end: LogOffset(6),
+        });
+        tokio::fs::write(root.join("commit.journal"), &bytes)
+            .await
+            .unwrap();
+    }
+    let (_tx, rx) = mpsc::channel(4);
+    let handle = spawn_dispatcher(
+        rx,
+        test_config(root.clone()),
+        Arc::new(DurableVisibility::new()),
+    )
+    .unwrap();
+    drop(_tx);
+    let result = handle.await.unwrap();
+    assert!(
+        result.is_err(),
+        "journal beyond lane data must fail startup"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn torn_journal_tail_excludes_last_record_on_recovery() {
+    let root = temp_root("torn-journal");
+    let key = b"torn-key";
+    let partition = PartitionId(lane_for_key(key, 4) as u32);
+    run_dispatcher_with(
+        root.clone(),
+        Arc::new(DurableVisibility::new()),
+        vec![
+            RawMessage {
+                key: key.to_vec(),
+                value: b"first".to_vec(),
+            },
+            RawMessage {
+                key: key.to_vec(),
+                value: b"second".to_vec(),
+            },
+        ],
+    )
+    .await;
+    let journal_path = root.join("commit.journal");
+    let len = tokio::fs::metadata(&journal_path).await.unwrap().len();
+    assert_eq!(len, 2 * ENTRY_BYTES as u64);
+    tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(&journal_path)
+        .await
+        .unwrap()
+        .set_len(len - 10)
+        .await
+        .unwrap();
+
+    let visibility = Arc::new(DurableVisibility::new());
+    run_dispatcher_with(root.clone(), visibility.clone(), Vec::new()).await;
+    assert_eq!(visibility.watermark(), Some(0));
+    assert_eq!(visibility.visible_end(partition), LogOffset(1));
+    let records = read_lane(&root, partition.0).await;
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].value, b"first");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
 async fn storage_failure_propagates_from_dispatcher() {
     let root = temp_root("failure");
     let file_root = root.join("not-a-directory");
@@ -274,7 +437,7 @@ async fn storage_failure_propagates_from_dispatcher() {
     let handle = spawn_dispatcher(
         rx,
         test_config(file_root),
-        Arc::new(InMemoryVisibility::new()),
+        Arc::new(DurableVisibility::new()),
     )
     .unwrap();
     tx.send(RawMessage {

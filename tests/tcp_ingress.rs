@@ -1,4 +1,4 @@
-use chronos_mq::consumer::InMemoryVisibility;
+use chronos_mq::commit::{CommitConfig, DurableVisibility};
 use chronos_mq::dispatcher::{spawn_dispatcher, DispatchError, DispatcherConfig, LaneOutcome};
 use chronos_mq::frame::{encode_frame, encode_frame_with_limits, FrameLimits, RawMessage};
 use chronos_mq::server::run_server;
@@ -75,7 +75,7 @@ impl FullPipeline {
         let storage_root = config.storage_root.clone();
         let segment_config = config.segment_config;
         let dispatcher_handle =
-            spawn_dispatcher(rx, config, Arc::new(InMemoryVisibility::new())).unwrap();
+            spawn_dispatcher(rx, config, Arc::new(DurableVisibility::new())).unwrap();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let server_handle = tokio::spawn(run_server(listener, tx.clone(), limits, shutdown_rx));
         Self {
@@ -344,6 +344,7 @@ async fn concurrent_clients_preserve_per_key_order_and_contiguous_sequences() {
             },
             reorder_capacity: 64,
             completion_capacity: 64,
+            commit: CommitConfig::default(),
         },
         FrameLimits::default(),
     )
