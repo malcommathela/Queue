@@ -360,6 +360,141 @@ async fn reader_sees_records_appended_after_open() {
 }
 
 #[tokio::test]
+async fn partial_body_of_final_record_is_torn_and_truncated() {
+    let root = temp_root("torn-partial-body");
+    let partition = PartitionId(11);
+    let config = small_config();
+    {
+        let mut log = SegmentedLog::open(&root, partition, config).await.unwrap();
+        log.append(0, b"k", b"survivor").await.unwrap();
+        log.append(1, b"k", b"body-cut-short").await.unwrap();
+    }
+    let seg = root
+        .join("partition-000011")
+        .join("00000000000000000000.seg");
+    let len = tokio::fs::metadata(&seg).await.unwrap().len();
+    tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(&seg)
+        .await
+        .unwrap()
+        .set_len(len - 3)
+        .await
+        .unwrap();
+    let log = SegmentedLog::open(&root, partition, config).await.unwrap();
+    assert_eq!(log.recovery().records_recovered, 1);
+    assert!(log.recovery().torn_tail_truncated_bytes > 0);
+    let mut reader = LogReader::open(&root, partition, config, LogOffset::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(
+        reader.next_record().await.unwrap().unwrap().value,
+        b"survivor"
+    );
+    assert!(reader.next_record().await.unwrap().is_none());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn invalid_version_in_final_record_is_torn() {
+    let root = temp_root("version-final");
+    let partition = PartitionId(12);
+    let config = small_config();
+    {
+        let mut log = SegmentedLog::open(&root, partition, config).await.unwrap();
+        log.append(0, b"k", b"v1").await.unwrap();
+        log.append(1, b"k", b"v2").await.unwrap();
+    }
+    let seg = root
+        .join("partition-000012")
+        .join("00000000000000000000.seg");
+    corrupt_byte(&seg, 28 + 4).await;
+    let log = SegmentedLog::open(&root, partition, config).await.unwrap();
+    assert_eq!(log.recovery().records_recovered, 1);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn invalid_version_with_valid_records_after_is_corruption() {
+    let root = temp_root("version-middle");
+    let partition = PartitionId(13);
+    let config = small_config();
+    {
+        let mut log = SegmentedLog::open(&root, partition, config).await.unwrap();
+        log.append(0, b"k", b"v1").await.unwrap();
+        log.append(1, b"k", b"v2").await.unwrap();
+        log.append(2, b"k", b"v3").await.unwrap();
+    }
+    let seg = root
+        .join("partition-000013")
+        .join("00000000000000000000.seg");
+    corrupt_byte(&seg, 4).await;
+    let err = match SegmentedLog::open(&root, partition, config).await {
+        Ok(_) => panic!("expected corruption error"),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(
+            err,
+            StorageError::Corruption { .. } | StorageError::UnsupportedVersion { .. }
+        ),
+        "got {err:?}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn corrupted_length_with_valid_records_after_is_corruption() {
+    let root = temp_root("length-middle");
+    let partition = PartitionId(14);
+    let config = small_config();
+    {
+        let mut log = SegmentedLog::open(&root, partition, config).await.unwrap();
+        log.append(0, b"k", b"v1").await.unwrap();
+        log.append(1, b"k", b"v2").await.unwrap();
+        log.append(2, b"k", b"v3").await.unwrap();
+    }
+    let seg = root
+        .join("partition-000014")
+        .join("00000000000000000000.seg");
+    corrupt_byte(&seg, 0).await;
+    let err = match SegmentedLog::open(&root, partition, config).await {
+        Ok(_) => panic!("expected corruption error"),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(err, StorageError::Corruption { .. }),
+        "got {err:?}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn corrupted_length_in_final_record_fails_hard_not_truncated() {
+    let root = temp_root("length-final");
+    let partition = PartitionId(15);
+    let config = small_config();
+    {
+        let mut log = SegmentedLog::open(&root, partition, config).await.unwrap();
+        log.append(0, b"k", b"v1").await.unwrap();
+        log.append(1, b"k", b"v2").await.unwrap();
+    }
+    let seg = root
+        .join("partition-000015")
+        .join("00000000000000000000.seg");
+    corrupt_byte(&seg, 28).await;
+    let err = match SegmentedLog::open(&root, partition, config).await {
+        Ok(_) => panic!("expected corruption error"),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(err, StorageError::Corruption { .. }),
+        "got {err:?}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
 async fn invalid_segment_config_rejected() {
     let root = temp_root("bad-config");
     assert!(SegmentedLog::open(

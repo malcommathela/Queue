@@ -79,21 +79,25 @@ lengths, CRC32, and sequence monotonicity, and cross-checking filename base offs
 - **Sealed segment fault** (truncation, CRC mismatch, bad version/length, non-monotonic
   sequence, base-offset mismatch): hard `StorageError::Corruption`. Open fails; nothing
   is truncated or hidden.
-- **Active (last) segment torn tail**: a fault is treated as a torn write when the
-  record is truncated by EOF, extends past EOF, has an implausible length, or is the
-  final record in the file. The file is truncated to the last valid record and the
-  report (`RecoveryReport`) records how many bytes were removed. This assumes records
-  are written with a single `write_all` per record, so a torn record can only appear at
-  the tail. A CRC-invalid record with a complete record after it is **not** torn — it
-  is corruption and open fails.
+- **Active (last) segment torn tail**: a fault is treated as a torn write only when
+  it is safely classifiable as one: the record is truncated by EOF (partial header or
+  body), or it has a plausible declared length and is the final record in the file
+  (its declared end reaches EOF). The file is truncated to the last valid record and
+  the report (`RecoveryReport`) records how many bytes were removed. This assumes
+  records are written with a single `write_all` per record, so a torn record can only
+  appear at the tail, its length field when fully present is exact, and a short read
+  is always a truncation. Anything else — an implausible length, a CRC/version error
+  with a complete record after it, a non-monotonic sequence — fails hard as corruption
+  even in the active segment, because truncating there could silently discard records
+  that were validly written after the fault.
 - A reader that meets a partial record in the active segment reports "nothing available
   yet" and retries from the same byte position; a CRC-invalid complete record is an
   error for readers too. Readers never truncate: only the owning writer's recovery does.
 
-Honest limitation: a corrupted length field in the middle of the active segment cannot
-be reliably distinguished from a torn header, so it truncates the tail there. Records
-after that point in the active segment would be lost on recovery. Sealed segments do
-not have this ambiguity and fail hard instead.
+Records are recovered (and the lane's visibility watermark published to the recovered
+end offset) when a lane opens its log at startup. The dispatcher also recovers the next
+global producer sequence as max(recovered sequences) + 1 across all partitions before
+assigning new IDs; exhaustion is an error, never a wrap.
 
 ## Durability (what is and is not claimed)
 
