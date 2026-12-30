@@ -198,17 +198,24 @@ impl PipelineHealth {
     pub fn is_healthy(&self) -> bool {
         !self.is_failed()
     }
-    /// Resolves when failure is marked (after the mark, immediately-ready
-    /// on the next call sites that register first — see `failed()`).
+    /// Resolves once failure has been marked. Registration happens
+    /// **before** the flag check: `enable()` registers this waiter with
+    /// the `Notify` first, then the flag is loaded. Either the flag is
+    /// already set (return now), or it is set later — at which point
+    /// `notify_waiters` necessarily wakes this already-registered waiter.
+    /// Checking the flag before registering would race: a `mark_failed`
+    /// landing between the check and the first poll would be lost
+    /// (`notify_waiters` does not store a permit). All concurrent waiters
+    /// resolve; calling after failure returns immediately.
     pub async fn failed(&self) {
-        loop {
-            let notified = self.notify.notified();
-            tokio::pin!(notified);
-            if self.is_failed() {
-                return;
-            }
-            notified.await;
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        // Register with the Notify *before* checking the flag.
+        let _ = notified.as_mut().enable();
+        if self.is_failed() {
+            return;
         }
+        notified.await;
     }
 }
 

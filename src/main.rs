@@ -76,7 +76,8 @@ async fn main() -> io::Result<()> {
         idle_timeout: env_usize("CHRONOS_IDLE_TIMEOUT_SECS").map(|s| Duration::from_secs(s as u64)),
         metrics: Some(metrics.clone()),
         v2: Some(V2Broker {
-            ingress_tx,
+            ingress_tx: ingress_tx.clone(),
+            health: Some(health.clone()),
             storage_root,
             segment_config,
             visibility,
@@ -84,24 +85,56 @@ async fn main() -> io::Result<()> {
         }),
     };
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let supervisor_health = health.clone();
-    let supervisor_shutdown = shutdown_tx.clone();
-    let supervisor = tokio::spawn(async move {
-        supervisor_health.failed().await;
-        tracing::error!("pipeline failure: stopping admission");
-        let _ = supervisor_shutdown.send(true);
-    });
+    // Health → admission stop: any fatal pipeline failure (error return
+    // from a lane/coordinator, or a join error including panic) lands
+    // here and shuts the server down. Erroneous server exit also folds
+    // into the same path below so we always observe dispatcher end.
+    let mut server_error: Option<String> = None;
     tokio::select! {
-        result = run_server_with_config(listener, legacy_tx, server_config, shutdown_rx) => result?,
+        result = run_server_with_config(listener, legacy_tx, server_config, shutdown_rx) => {
+            if let Err(e) = result {
+                server_error = Some(e.to_string());
+                health.mark_failed();
+                tracing::error!(error = %e, "TCP server failed");
+            }
+        }
+        _ = health.failed() => {
+            tracing::error!("pipeline failure: stopping admission");
+        }
         _ = tokio::signal::ctrl_c() => {
-            let _ = shutdown_tx.send(true);
+            tracing::info!("shutdown requested (ctrl-c)");
         }
     }
-    supervisor.abort();
-    let lanes = dispatcher
-        .await
-        .map_err(io::Error::other)?
-        .map_err(io::Error::other)?;
+    // Stop admission (idempotent) and let in-flight connection handlers
+    // observe shutdown; then close ingress so the dispatcher drains.
+    let _ = shutdown_tx.send(true);
+    drop(ingress_tx);
+    // legacy_tx was moved into the server future by the select! above and
+    // is dropped with it; the forwarder ends when the server's cloned
+    // senders drop, closing legacy delivery to the dispatcher.
+
+    // Observe dispatcher termination explicitly: Ok ⇒ clean drain,
+    // Err(error) ⇒ fatal pipeline error, Err(join) ⇒ panic/abort.
+    // Intentional shutdown that drains cleanly is NOT marked failure.
+    let lanes = match dispatcher.await {
+        Ok(Ok(lanes)) => lanes,
+        Ok(Err(e)) => {
+            health.mark_failed();
+            return Err(io::Error::other(format!("dispatcher failed: {e}")));
+        }
+        Err(join_err) => {
+            health.mark_failed();
+            return Err(io::Error::other(format!(
+                "dispatcher task terminated abnormally (panic?): {join_err}"
+            )));
+        }
+    };
+    if let Some(e) = &server_error {
+        if lanes.is_empty() {
+            return Err(io::Error::other(e.clone()));
+        }
+        tracing::warn!(error = %e, "server errored; pipeline drained cleanly");
+    }
     let total: u64 = lanes.iter().map(|lane| lane.records_appended).sum();
     println!("processed {total} messages across {} lanes", lanes.len());
     println!("metrics: {:?}", metrics.snapshot());

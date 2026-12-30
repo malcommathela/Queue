@@ -47,6 +47,10 @@ pub struct V2Broker {
     pub segment_config: SegmentConfig,
     pub visibility: Arc<DurableVisibility>,
     pub lane_count: usize,
+    /// Pipeline health: when failed, produce admission is refused
+    /// (error ack, never a success ack) instead of queueing work whose
+    /// durability is uncertain. `None` = always admit (tests/legacy).
+    pub health: Option<Arc<crate::dispatcher::PipelineHealth>>,
 }
 
 pub async fn handle_connection<R>(
@@ -343,6 +347,20 @@ async fn handle_v2_produce(
             });
         }
     };
+    // Admission gate (Issue #12): a failed pipeline must not accept new
+    // work — its durability is uncertain. Refuse with an error ack rather
+    // than queueing into a dead pipeline or (worse) acking success.
+    if let Some(health) = &broker.health {
+        if health.is_failed() {
+            tracing::warn!("produce refused: pipeline unhealthy");
+            return Some(ProduceAck {
+                producer_id,
+                producer_seq,
+                global_sequence: u64::MAX,
+                status: ACK_ERROR,
+            });
+        }
+    }
     let (resp_tx, resp_rx) = tokio::sync::oneshot::channel::<IngressAck>();
     let message = IngressMessage {
         key,
@@ -365,14 +383,32 @@ async fn handle_v2_produce(
             status: ACK_ERROR,
         });
     }
-    match resp_rx.await {
-        Ok(ack) => Some(ProduceAck {
+    // Race the reply against pipeline failure: if the pipeline dies while
+    // a request is in flight, resolve as an error ack (retryable) unless
+    // the durable ack already arrived. A success ack is only ever the
+    // coordinator's post-sync reply, so this can never fabricate one.
+    let mut resp_rx = resp_rx;
+    let ack_result: Option<IngressAck> = match &broker.health {
+        Some(health) => {
+            tokio::select! {
+                biased;
+                result = &mut resp_rx => result.ok(),
+                _ = health.failed() => {
+                    // Give an already-arrived ack priority on this poll.
+                    resp_rx.try_recv().ok()
+                }
+            }
+        }
+        None => (&mut resp_rx).await.ok(),
+    };
+    match ack_result {
+        Some(ack) => Some(ProduceAck {
             producer_id,
             producer_seq,
             global_sequence: ack.global_sequence,
             status: ack.status,
         }),
-        Err(_) => Some(ProduceAck {
+        None => Some(ProduceAck {
             producer_id,
             producer_seq,
             global_sequence: u64::MAX,
