@@ -13,7 +13,7 @@
 //! separate warm-up run per case before the measured run).
 //! Run: cargo bench --bench v2_production_bench
 use chronos_mq::commit::{CommitConfig, DurableVisibility, IngressMessage};
-use chronos_mq::dispatcher::{spawn_dispatcher_v2, DispatcherConfig};
+use chronos_mq::dispatcher::{spawn_dispatcher_v2_supervised, DispatcherConfig, PipelineHealth};
 use chronos_mq::frame::RawMessage;
 use chronos_mq::metrics::Metrics;
 use chronos_mq::netproto::{
@@ -156,11 +156,18 @@ async fn start_broker(
     };
     let lane_count = config.lane_count;
     let segment_config = config.segment_config;
-    let dispatcher = spawn_dispatcher_v2(ingress_rx, config, visibility.clone()).unwrap();
+    // Supervised dispatcher (Phase 1, now on main): health gate shared
+    // with the broker so the bench exercises the same admission path as
+    // production main.
+    let health = Arc::new(PipelineHealth::new());
+    let dispatcher =
+        spawn_dispatcher_v2_supervised(ingress_rx, config, visibility.clone(), health.clone())
+            .unwrap();
     let (shutdown, shutdown_rx) = watch::channel(false);
     let server_config = ServerConfig {
         v2: Some(V2Broker {
             ingress_tx,
+            health: Some(health),
             storage_root: root.to_path_buf(),
             segment_config,
             visibility,
