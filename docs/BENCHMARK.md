@@ -22,6 +22,17 @@ sends one duplicate retry of its seq 0; the bench asserts it resolves as
 `ACK_DUPLICATE` with the same global sequence (`dup_ok=1` in every case)
 and that `stored == records` (2,000 in every case below).
 
+**Latency definition (corrected):** each normal produce-to-ack latency is
+recorded immediately when its ACK arrives, *before* the duplicate retry
+is issued, so duplicate-retry time never inflates normal percentiles.
+Duplicate retries are timed separately and reported only as
+`dup_retry_p50` / `dup_retry_mean` (in-memory dedup hit: ~0.13–0.53 ms at
+c1–c16, ~2.2 ms at c64 under load — vs ~15.6 ms normal p50). The bench
+server lifecycle is also explicit: the server task handle is retained,
+shutdown is signalled after the workload, and both server and dispatcher
+are awaited under bounded timeouts with errors/panics surfaced; stored
+count and dup correctness are hard-asserted per case.
+
 Axes: concurrency 1/4/16/64 (256 B, 64 keys, uniform) · payload
 256 B / 1 KiB / 4 KiB (c4) · key cardinality 1 / 64 / 4096 (c4, uniform,
 256 B) · distribution uniform / hot (80% key-0) / skewed (c4, 256 B).
@@ -33,15 +44,19 @@ iterations per case (13 for c64).
 | Case | rec/s | MB/s | p50 | p95 | p99 | dup_ok |
 |---|---:|---:|---:|---:|---:|---|
 | v2/c1/256B | 64 | 0.02 | 15.6 ms | 16.4 ms | 16.9 ms | 1 |
-| v2/c4/256B | 257 | 0.07 | 15.6 ms | 16.5 ms | 16.9 ms | 1 |
-| v2/c16/256B | 1,023 | 0.26 | 15.6 ms | 16.6 ms | 17.4 ms | 1 |
-| v2/c64/256B | 4,471 | 1.14 | 11.9 ms | 26.5 ms | 28.1 ms | 1 |
-| v2/c4/1KiB | 257 | 0.26 | 15.6 ms | 16.5 ms | 16.9 ms | 1 |
-| v2/c4/4KiB | 257 | 1.05 | 15.6 ms | 17.1 ms | 17.1 ms | 1 |
-| v2/c4/card1 | 257 | 0.07 | 15.6 ms | 16.4 ms | 16.9 ms | 1 |
-| v2/c4/card4096 | 257 | 0.07 | 15.6 ms | 16.5 ms | 17.0 ms | 1 |
-| v2/c4/hot | 257 | 0.07 | 15.6 ms | 16.5 ms | 17.0 ms | 1 |
+| v2/c4/256B | 257 | 0.07 | 15.6 ms | 16.5 ms | 17.0 ms | 1 |
+| v2/c16/256B | 1,025 | 0.26 | 15.6 ms | 16.7 ms | 17.2 ms | 1 |
+| v2/c64/256B | 4,877 | 1.25 | 10.7 ms | 24.8 ms | 27.0 ms | 1 |
+| v2/c4/1KiB | 256 | 0.26 | 15.6 ms | 16.5 ms | 17.5 ms | 1 |
+| v2/c4/4KiB | 256 | 1.05 | 15.6 ms | 16.5 ms | 17.1 ms | 1 |
+| v2/c4/card1 | 257 | 0.07 | 15.5 ms | 16.5 ms | 17.1 ms | 1 |
+| v2/c4/card4096 | 255 | 0.07 | 15.6 ms | 16.8 ms | 20.3 ms | 1 |
+| v2/c4/hot | 257 | 0.07 | 15.6 ms | 16.5 ms | 17.5 ms | 1 |
 | v2/c4/skewed | 257 | 0.07 | 15.6 ms | 16.5 ms | 16.9 ms | 1 |
+
+(Corrected run: normal latencies exclude duplicate-retry time; the
+previous run's c64 p50 of 11.9 ms included 64 inflated seq-0 samples,
+now recorded separately as `dup_retry_*` ≈ 2.2 ms at c64.)
 
 Broker config in the bench: 4 lanes, lane channel capacity 256, reorder
 capacity 4096, completion capacity 512, commit `max_batch=64`,
@@ -66,11 +81,11 @@ contention.
 
 | Case | lane append | lane sync | completion-collect | journal sync | dedup sync |
 |---|---:|---:|---:|---:|---:|
-| v2/c1/256B | 22 | 1,039 | 11,725 | 1,273 | 1,105 |
-| v2/c4/256B | 97 | 1,120 | 11,571 | 1,295 | 1,124 |
-| v2/c16/256B | 547 | 1,118 | 10,596 | 1,307 | 1,146 |
-| v2/c64/256B | 1,079 | 1,080 | 5,743 | 1,111 | 1,082 |
-| v2/c4/4KiB | 190 | 1,176 | 11,351 | 1,308 | 1,134 |
+| v2/c1/256B | 21 | 1,032 | 11,776 | 1,258 | 1,095 |
+| v2/c4/256B | 73 | 1,150 | 11,544 | 1,281 | 1,106 |
+| v2/c16/256B | 482 | 1,088 | 10,832 | 1,279 | 1,097 |
+| v2/c64/256B | 941 | 987 | 5,374 | 964 | 892 |
+| v2/c4/4KiB | 152 | 964 | 12,098 | 1,078 | 925 |
 
 (v2/c4/1KiB, card1, card4096, hot, skewed are within ~±10% of the c4/256B
 row on every stage — payload size, cardinality, and distribution do not
@@ -84,9 +99,9 @@ Representative measured run per case:
 | Case | lane batches | journal batches |
 |---|---|---|
 | v2/c1/256B | [2000, 0, 0, 0, 0, 0, 0] | [2000, 0, 0, 0, 0, 0, 0] |
-| v2/c4/256B | [1220, 219, 112, 0, 0, 0, 0] | [2, 0, 500, 0, 0, 0, 0] |
-| v2/c16/256B | [209, 12, 0, 0, 125, 0, 0] | [3, 0, 0, 0, 125, 0, 0] |
-| v2/c64/256B | [97, 20, 24, 13, 1, 0, 31] | [4, 2, 3, 0, 1, 0, 31] |
+| v2/c4/256B | [887, 272, 182, 0, 0, 0, 0] | [4, 0, 499, 0, 0, 0, 0] |
+| v2/c16/256B | [101, 2, 0, 0, 125, 0, 0] | [1, 0, 0, 0, 125, 0, 0] |
+| v2/c64/256B | [87, 4, 11, 3, 7, 0, 31] | [4, 2, 0, 1, 1, 0, 31] |
 
 At c1 there is never anything to batch (2000 singleton batches, 2000
 journal batches). At c64 most retirements coalesce into full 64-record
