@@ -113,6 +113,7 @@ async fn start_broker(
     tokio::task::JoinHandle<
         Result<Vec<chronos_mq::dispatcher::LaneOutcome>, chronos_mq::dispatcher::DispatchError>,
     >,
+    tokio::task::JoinHandle<std::io::Result<()>>,
 ) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -173,11 +174,9 @@ async fn start_broker(
         server_config,
         shutdown_rx,
     ));
-    // Leak the server handle task reference via shutdown; join dispatcher at end.
-    tokio::spawn(async move {
-        let _ = server.await;
-    });
-    (addr, shutdown, dispatcher)
+    // The server JoinHandle is returned to run_case, which signals shutdown
+    // after the workload and awaits termination (bounded) — never discarded.
+    (addr, shutdown, dispatcher, server)
 }
 
 async fn run_case(
@@ -185,8 +184,8 @@ async fn run_case(
     n: u64,
     metrics: &Arc<Metrics>,
     root: PathBuf,
-) -> (Duration, Vec<Duration>, u64, u64) {
-    let (addr, shutdown, dispatcher) = start_broker(&root, metrics.clone()).await;
+) -> (Duration, Vec<Duration>, Vec<Duration>, u64, u64) {
+    let (addr, shutdown, dispatcher, server) = start_broker(&root, metrics.clone()).await;
     let mut handles = Vec::new();
     let value = vec![0xABu8; case.payload];
     for p in 0..case.concurrency {
@@ -205,6 +204,7 @@ async fn run_case(
             let mut stream = TcpStream::connect(addr).await.unwrap();
             let producer_id = (p + 1) as u16;
             let mut lats = Vec::with_capacity(per_producer as usize);
+            let mut dup_lats: Vec<Duration> = Vec::new();
             #[allow(unused_assignments)]
             let mut first_global = u64::MAX;
             let mut first_dup_ok = false;
@@ -227,9 +227,16 @@ async fn run_case(
                     status, ACK_COMMITTED,
                     "producer {producer_id} seq {seq} status {status}"
                 );
+                // Record the normal produce-to-ack latency IMMEDIATELY,
+                // before issuing the duplicate retry below, so duplicate
+                // time can never inflate normal produce percentiles.
+                lats.push(t0.elapsed());
+                black_box(frame.body.len());
                 if seq == 0 {
                     first_global = u64::from_be_bytes(frame.body[10..18].try_into().unwrap());
                     // Duplicate retry of seq 0: must resolve as duplicate with same global seq.
+                    // Timed separately and reported only as duplicate-retry latency.
+                    let dup_t0 = Instant::now();
                     stream
                         .write_all(&encode_produce(producer_id, 0, key.as_bytes(), &value))
                         .await
@@ -240,29 +247,44 @@ async fn run_case(
                             .expect("dup ack timeout")
                             .unwrap()
                             .expect("closed before dup ack");
+                    dup_lats.push(dup_t0.elapsed());
                     let dstatus = dup.body[18];
                     let dglobal = u64::from_be_bytes(dup.body[10..18].try_into().unwrap());
                     first_dup_ok = dstatus == ACK_DUPLICATE && dglobal == first_global;
                 }
-                lats.push(t0.elapsed());
-                black_box(frame.body.len());
             }
-            (lats, first_dup_ok)
+            (lats, dup_lats, first_dup_ok)
         }));
     }
     let started = Instant::now();
     let mut all_lats = Vec::new();
+    let mut all_dup_lats = Vec::new();
     let mut dup_ok_all = true;
     for h in handles {
-        let (lats, dup_ok) = h.await.unwrap();
+        let (lats, dup_lats, dup_ok) = h.await.unwrap();
         dup_ok_all &= dup_ok;
         all_lats.extend(lats);
+        all_dup_lats.extend(dup_lats);
     }
     let elapsed = started.elapsed();
-    let _ = shutdown.send(true);
-    let outcomes = dispatcher.await.unwrap().unwrap();
+    // Bounded, observed shutdown: signal the server, then await BOTH the
+    // server and dispatcher with hard timeouts and surface errors/panics.
+    // (elapsed above measures only the workload, not shutdown.)
+    shutdown
+        .send(true)
+        .expect("failed to signal benchmark server shutdown");
+    let server_result = tokio::time::timeout(Duration::from_secs(30), server)
+        .await
+        .expect("benchmark server did not terminate within 30s of shutdown signal")
+        .expect("benchmark server task panicked");
+    server_result.expect("benchmark server returned an error");
+    let outcomes = tokio::time::timeout(Duration::from_secs(30), dispatcher)
+        .await
+        .expect("dispatcher did not terminate within 30s of shutdown")
+        .expect("dispatcher task panicked")
+        .expect("dispatcher returned an error");
     let stored: u64 = outcomes.iter().map(|o| o.records_appended).sum();
-    (elapsed, all_lats, stored, dup_ok_all as u64)
+    (elapsed, all_lats, all_dup_lats, stored, dup_ok_all as u64)
 }
 
 fn main() {
@@ -364,18 +386,23 @@ fn main() {
                     let root = std::env::temp_dir().join(format!("chronos-v2bench-{}", std::process::id()));
                     let _ = std::fs::remove_dir_all(&root);
                     let _ = std::fs::create_dir_all(&root);
-                    let (elapsed, mut lats, stored, dup_ok) = rt.block_on(run_case(case, n, &metrics, root.clone()));
+                    let (elapsed, mut lats, mut dup_lats, stored, dup_ok) = rt.block_on(run_case(case, n, &metrics, root.clone()));
+                    assert_eq!(stored, n, "case {case_name} stored {stored} != records {n}");
+                    assert_eq!(dup_ok, 1, "case {case_name} duplicate verification failed");
                     let _ = std::fs::remove_dir_all(&root);
                     let (la, ls, cw, js, dd) = metrics.stage_means_us();
                     let lh = metrics.lane_batch_hist();
                     let jh = metrics.journal_batch_hist();
                     println!(
-                        "case={case_name} records={n} stored={stored} dup_ok={dup_ok} throughput={:.0} rec/s {:.2} MB/s p50={:?} p95={:?} p99={:?} | stage_means_us append={la:.0} lane_sync={ls:.0} completion_wait={cw:.0} journal_sync={js:.0} dedup_sync={dd:.0} | lane_hist={lh:?} journal_hist={jh:?} metrics={:?}",
+                        "case={case_name} records={n} stored={stored} dup_ok={dup_ok} throughput={:.0} rec/s {:.2} MB/s p50={:?} p95={:?} p99={:?} dup_retry_p50={:?} dup_retry_mean={:?} | stage_means_us append={la:.0} lane_sync={ls:.0} completion_wait={cw:.0} journal_sync={js:.0} dedup_sync={dd:.0} | lane_hist={lh:?} journal_hist={jh:?} metrics={:?}",
                         n as f64 / elapsed.as_secs_f64(),
                         n as f64 * case.payload as f64 / elapsed.as_secs_f64() / 1e6,
                         percentile(&mut lats, 0.50),
                         percentile(&mut lats.clone(), 0.95),
                         percentile(&mut lats, 0.99),
+                        percentile(&mut dup_lats, 0.50),
+                        dup_lats.iter().sum::<Duration>()
+                            / dup_lats.len().max(1).try_into().unwrap_or(1),
                         metrics.snapshot(),
                     );
                     total += elapsed;
