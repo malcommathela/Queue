@@ -59,6 +59,8 @@ fn zero_lanes_rejected() {
             lane_capacity: 1,
             storage_root: root.clone(),
             segment_config: SegmentConfig::default(),
+            reorder_capacity: 4,
+            completion_capacity: 4,
         },
         Arc::new(InMemoryVisibility::new()),
     )
@@ -71,6 +73,8 @@ fn zero_lanes_rejected() {
             lane_capacity: 0,
             storage_root: root,
             segment_config: SegmentConfig::default(),
+            reorder_capacity: 4,
+            completion_capacity: 4,
         },
         Arc::new(InMemoryVisibility::new()),
     )
@@ -93,6 +97,8 @@ async fn sequences_are_contiguous_and_per_key_order_preserved_in_storage() {
                 max_segment_age: None,
                 max_record_size: 8192,
             },
+            reorder_capacity: 4,
+            completion_capacity: 4,
         },
         visibility.clone(),
     )
@@ -166,6 +172,8 @@ fn test_config(root: PathBuf) -> DispatcherConfig {
             max_segment_age: None,
             max_record_size: 8192,
         },
+        reorder_capacity: 2,
+        completion_capacity: 4,
     }
 }
 
