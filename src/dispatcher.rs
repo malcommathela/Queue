@@ -7,9 +7,12 @@ use crate::storage::{LogOffset, PartitionId, SegmentConfig, SegmentedLog, Storag
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::mpsc;
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 /// Lane append batching: a lane worker appends up to this many queued
 /// records, then performs ONE segment `sync_all` covering the whole batch,
@@ -172,6 +175,132 @@ pub fn lane_for_key(key: &[u8], lane_count: usize) -> usize {
     (hash % lane_count as u64) as usize
 }
 
+/// Shared health state for one spawned pipeline. The dispatcher sets
+/// `failed` on any fatal error (lane/coordinator failure, panic, channel
+/// closure); `main` supervises on it and stops admission. Never cleared.
+#[derive(Debug, Default)]
+pub struct PipelineHealth {
+    failed: AtomicBool,
+    notify: Notify,
+}
+
+impl PipelineHealth {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn mark_failed(&self) {
+        self.failed.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+    pub fn is_failed(&self) -> bool {
+        self.failed.load(Ordering::SeqCst)
+    }
+    pub fn is_healthy(&self) -> bool {
+        !self.is_failed()
+    }
+    /// Resolves when failure is marked (after the mark, immediately-ready
+    /// on the next call sites that register first — see `failed()`).
+    pub async fn failed(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            if self.is_failed() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// Collect one commit batch from `completion_rx`.
+///
+/// Semantics (Issue #12):
+/// - `first` starts the batch; a single **absolute deadline** is taken from
+///   its arrival — later completions never extend it.
+/// - `max_batch` is a hard upper bound; collection stops at it.
+/// - `max_wait == 0` means: drain only what is already queued (`try_recv`).
+/// - Channel closure ends collection immediately; the caller drains and
+///   retires what it has, then shuts down explicitly.
+/// - Returns `(events, closed)` where `closed` is true when the completion
+///   channel closed during collection (or yielded nothing more while the
+///   sender side is gone). Callers break their loop after retiring `events`.
+pub(crate) async fn collect_commit_batch(
+    config: &CommitConfig,
+    first: Option<CompletionEvent>,
+    rx: &mut mpsc::Receiver<CompletionEvent>,
+) -> (Vec<CompletionEvent>, bool) {
+    let mut events = Vec::new();
+    let first = match first {
+        Some(event) => event,
+        None => match rx.recv().await {
+            Some(event) => event,
+            None => return (events, true),
+        },
+    };
+    events.push(first);
+    if events.len() >= config.max_batch {
+        return (events, false);
+    }
+    if config.max_wait.is_zero() {
+        loop {
+            if events.len() >= config.max_batch {
+                return (events, false);
+            }
+            match rx.try_recv() {
+                Ok(event) => events.push(event),
+                Err(mpsc::error::TryRecvError::Empty) => return (events, false),
+                Err(mpsc::error::TryRecvError::Disconnected) => return (events, true),
+            }
+        }
+    }
+    // One absolute deadline from the first completion. `sleep_until` +
+    // `recv` is cancelled at the deadline regardless of intermediate
+    // arrivals — the old code restarted `timeout(max_wait, recv)` per event.
+    let deadline = Instant::now() + config.max_wait;
+    loop {
+        if events.len() >= config.max_batch {
+            return (events, false);
+        }
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => return (events, false),
+            next = rx.recv() => match next {
+                Some(event) => events.push(event),
+                None => return (events, true),
+            },
+        }
+    }
+}
+
+/// Wraps a whole pipeline future: on ANY error return (including early `?`
+/// exits during journal/lane startup, before the tail error handling), the
+/// shared health flag is marked failed and the metric counted. This is the
+/// supervision invariant of Issue #12 — no failure path can exit silently.
+async fn supervise(
+    health: Arc<PipelineHealth>,
+    metrics: Option<Arc<crate::metrics::Metrics>>,
+    fut: impl std::future::Future<Output = Result<Vec<LaneOutcome>, DispatchError>>,
+) -> Result<Vec<LaneOutcome>, DispatchError> {
+    let result = fut.await;
+    if result.is_err() {
+        health.mark_failed();
+        if let Some(m) = &metrics {
+            m.inc(&m.pipeline_failures);
+        }
+    }
+    result
+}
+
+/// Test-only access to the batch collector (it is otherwise crate-private
+/// coordinator machinery).
+#[doc(hidden)]
+pub async fn collect_commit_batch_for_test(
+    config: &CommitConfig,
+    first: Option<CompletionEvent>,
+    rx: &mut mpsc::Receiver<CompletionEvent>,
+) -> (Vec<CompletionEvent>, bool) {
+    collect_commit_batch(config, first, rx).await
+}
+
 fn lock_buffer(buffer: &Mutex<ReorderBuffer>) -> MutexGuard<'_, ReorderBuffer> {
     buffer
         .lock()
@@ -183,7 +312,13 @@ pub fn spawn_dispatcher(
     config: DispatcherConfig,
     visibility: Arc<DurableVisibility>,
 ) -> io::Result<JoinHandle<Result<Vec<LaneOutcome>, DispatchError>>> {
-    spawn_pipeline(ingress_rx, config, visibility, None)
+    spawn_pipeline(
+        ingress_rx,
+        config,
+        visibility,
+        None,
+        Arc::new(PipelineHealth::new()),
+    )
 }
 
 pub fn spawn_dispatcher_with_acks(
@@ -192,7 +327,24 @@ pub fn spawn_dispatcher_with_acks(
     visibility: Arc<DurableVisibility>,
     ack_tx: mpsc::Sender<Ack>,
 ) -> io::Result<JoinHandle<Result<Vec<LaneOutcome>, DispatchError>>> {
-    spawn_pipeline(ingress_rx, config, visibility, Some(ack_tx))
+    spawn_pipeline(
+        ingress_rx,
+        config,
+        visibility,
+        Some(ack_tx),
+        Arc::new(PipelineHealth::new()),
+    )
+}
+
+/// Supervised variant: `health` is marked failed on any fatal pipeline
+/// error (see `PipelineHealth`); supervisors should stop admission then.
+pub fn spawn_dispatcher_supervised(
+    ingress_rx: mpsc::Receiver<RawMessage>,
+    config: DispatcherConfig,
+    visibility: Arc<DurableVisibility>,
+    health: Arc<PipelineHealth>,
+) -> io::Result<JoinHandle<Result<Vec<LaneOutcome>, DispatchError>>> {
+    spawn_pipeline(ingress_rx, config, visibility, None, health)
 }
 
 /// v2 pipeline: ingress carries producer identity + per-request reply
@@ -203,255 +355,270 @@ pub fn spawn_dispatcher_v2(
     config: DispatcherConfig,
     visibility: Arc<DurableVisibility>,
 ) -> io::Result<JoinHandle<Result<Vec<LaneOutcome>, DispatchError>>> {
+    spawn_dispatcher_v2_supervised(
+        ingress_rx,
+        config,
+        visibility,
+        Arc::new(PipelineHealth::new()),
+    )
+}
+
+/// Supervised v2 variant: `health` is marked failed on any fatal error.
+pub fn spawn_dispatcher_v2_supervised(
+    ingress_rx: mpsc::Receiver<IngressMessage>,
+    config: DispatcherConfig,
+    visibility: Arc<DurableVisibility>,
+    health: Arc<PipelineHealth>,
+) -> io::Result<JoinHandle<Result<Vec<LaneOutcome>, DispatchError>>> {
     config
         .validate()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-    Ok(tokio::spawn(async move {
-        use crate::netproto::{DedupStore, DedupVerdict};
-        let mut journal = CommitJournal::open(&config.storage_root).await?;
-        let dedup = Arc::new(tokio::sync::Mutex::new(
-            DedupStore::open(&config.storage_root).await?,
-        ));
-        tracing::info!(
-            entries = journal.entry_count(),
-            torn_tail_bytes = journal.recovery().torn_tail_truncated_bytes,
-            watermark = ?journal.watermark(),
-            "commit journal recovered"
-        );
-        visibility.seed_from_journal(&journal);
-        let start_sequence = match journal.watermark() {
-            None => 0,
-            Some(watermark) => watermark
-                .checked_add(1)
-                .ok_or(StorageError::SequenceExhausted)?,
-        };
-        let buffer = Arc::new(Mutex::new(ReorderBuffer::new(
-            config.reorder_capacity,
-            start_sequence,
-        )?));
-        let retire_notify = Arc::new(Notify::new());
-        let (completion_tx, mut completion_rx) =
-            mpsc::channel::<CompletionEvent>(config.completion_capacity);
-        let mut lane_txs = Vec::with_capacity(config.lane_count);
-        let mut lane_handles = Vec::with_capacity(config.lane_count);
-        for lane in 0..config.lane_count {
-            let partition = PartitionId(lane as u32);
-            let mut log =
-                SegmentedLog::open(&config.storage_root, partition, config.segment_config).await?;
-            log.truncate_to(journal.visible_end(partition)).await?;
-            let start_offset = log.end_offset();
-            let (tx, rx) = mpsc::channel::<SequencedMessage>(config.lane_capacity);
-            lane_txs.push(tx);
-            let lane_completion_tx = completion_tx.clone();
-            let lane_handle: JoinHandle<Result<LaneOutcome, StorageError>> = tokio::spawn(
-                run_lane(log, partition, start_offset, rx, lane_completion_tx),
+    let supervise_health = health.clone();
+    let supervise_metrics = config.metrics.clone();
+    Ok(tokio::spawn(supervise(
+        supervise_health,
+        supervise_metrics,
+        async move {
+            use crate::netproto::{DedupStore, DedupVerdict};
+            let mut journal = CommitJournal::open(&config.storage_root).await?;
+            let dedup = Arc::new(tokio::sync::Mutex::new(
+                DedupStore::open(&config.storage_root).await?,
+            ));
+            tracing::info!(
+                entries = journal.entry_count(),
+                torn_tail_bytes = journal.recovery().torn_tail_truncated_bytes,
+                watermark = ?journal.watermark(),
+                "commit journal recovered"
             );
-            lane_handles.push(lane_handle);
-        }
-        drop(completion_tx);
-        let coordinator_buffer = buffer.clone();
-        let coordinator_notify = retire_notify.clone();
-        let coordinator_visibility = visibility.clone();
-        let coordinator_metrics = config.metrics.clone();
-        let coordinator_dedup = dedup.clone();
-        let commit_config = config.commit;
-        let coordinator_handle = tokio::spawn(async move {
-            let mut retired_total: u64 = 0;
-            while let Some(first) = completion_rx.recv().await {
-                let mut events = vec![first];
-                if events.len() < commit_config.max_batch {
-                    if commit_config.max_wait.is_zero() {
-                        loop {
-                            if events.len() >= commit_config.max_batch {
-                                break;
-                            }
-                            match completion_rx.try_recv() {
-                                Ok(event) => events.push(event),
-                                Err(_) => break,
-                            }
-                        }
-                    } else {
-                        while events.len() < commit_config.max_batch {
-                            match tokio::time::timeout(commit_config.max_wait, completion_rx.recv())
-                                .await
-                            {
-                                Ok(Some(event)) => events.push(event),
-                                _ => break,
-                            }
-                        }
+            visibility.seed_from_journal(&journal);
+            let start_sequence = match journal.watermark() {
+                None => 0,
+                Some(watermark) => watermark
+                    .checked_add(1)
+                    .ok_or(StorageError::SequenceExhausted)?,
+            };
+            let buffer = Arc::new(Mutex::new(ReorderBuffer::new(
+                config.reorder_capacity,
+                start_sequence,
+            )?));
+            let retire_notify = Arc::new(Notify::new());
+            let (completion_tx, mut completion_rx) =
+                mpsc::channel::<CompletionEvent>(config.completion_capacity);
+            let mut lane_txs = Vec::with_capacity(config.lane_count);
+            let mut lane_handles = Vec::with_capacity(config.lane_count);
+            for lane in 0..config.lane_count {
+                let partition = PartitionId(lane as u32);
+                let mut log =
+                    SegmentedLog::open(&config.storage_root, partition, config.segment_config)
+                        .await?;
+                log.truncate_to(journal.visible_end(partition)).await?;
+                let start_offset = log.end_offset();
+                let (tx, rx) = mpsc::channel::<SequencedMessage>(config.lane_capacity);
+                lane_txs.push(tx);
+                let lane_completion_tx = completion_tx.clone();
+                let lane_handle: JoinHandle<Result<LaneOutcome, StorageError>> = tokio::spawn(
+                    run_lane(log, partition, start_offset, rx, lane_completion_tx),
+                );
+                lane_handles.push(lane_handle);
+            }
+            drop(completion_tx);
+            let coordinator_buffer = buffer.clone();
+            let coordinator_notify = retire_notify.clone();
+            let coordinator_visibility = visibility.clone();
+            let coordinator_metrics = config.metrics.clone();
+            let coordinator_dedup = dedup.clone();
+            let commit_config = config.commit;
+            let coordinator_handle = tokio::spawn(async move {
+                let mut retired_total: u64 = 0;
+                while let Some(first) = completion_rx.recv().await {
+                    let (events, _closed) =
+                        collect_commit_batch(&commit_config, Some(first), &mut completion_rx).await;
+                    for event in events {
+                        lock_buffer(&coordinator_buffer).complete(event)?;
                     }
+                    let mut retired_now = Vec::new();
+                    loop {
+                        let next = {
+                            let mut guard = lock_buffer(&coordinator_buffer);
+                            guard.retire_next()
+                        };
+                        let Some(one) = next else { break };
+                        retired_now.push(one);
+                    }
+                    if !retired_now.is_empty() {
+                        // 1) durable commit of the records themselves
+                        let entries: Vec<_> = retired_now.iter().map(JournalEntry::from).collect();
+                        journal.append_batch(&entries).await?;
+                        // 2) durable dedup mappings for the whole batch (one sync)
+                        //    before any ack leaves
+                        {
+                            let batch: Vec<(u16, u64, u64)> = retired_now
+                                .iter()
+                                .filter_map(|one| {
+                                    one.producer.map(|(pid, pseq)| (pid, pseq, one.sequence))
+                                })
+                                .collect();
+                            coordinator_dedup.lock().await.record_batch(&batch).await?;
+                        }
+                        if let Some(metrics) = &coordinator_metrics {
+                            metrics.inc(&metrics.journal_batches);
+                            for _ in &retired_now {
+                                metrics.inc(&metrics.records_retired);
+                            }
+                        }
+                        for one in &retired_now {
+                            coordinator_visibility.advance_sequence(
+                                one.completion.partition,
+                                one.completion.visible_end,
+                                one.sequence,
+                            );
+                        }
+                        let retired_count = retired_now.len() as u64;
+                        for one in retired_now {
+                            if let Some(resp) = one.resp {
+                                let _ = resp.send(IngressAck {
+                                    global_sequence: one.sequence,
+                                    status: 0,
+                                });
+                            }
+                        }
+                        retired_total += retired_count;
+                    }
+                    coordinator_notify.notify_waiters();
                 }
-                for event in events {
-                    lock_buffer(&coordinator_buffer).complete(event)?;
-                }
-                let mut retired_now = Vec::new();
                 loop {
                     let next = {
                         let mut guard = lock_buffer(&coordinator_buffer);
                         guard.retire_next()
                     };
                     let Some(one) = next else { break };
-                    retired_now.push(one);
-                }
-                if !retired_now.is_empty() {
-                    // 1) durable commit of the records themselves
-                    let entries: Vec<_> = retired_now.iter().map(JournalEntry::from).collect();
-                    journal.append_batch(&entries).await?;
-                    // 2) durable dedup mappings for the whole batch (one sync)
-                    //    before any ack leaves
-                    {
-                        let batch: Vec<(u16, u64, u64)> = retired_now
-                            .iter()
-                            .filter_map(|one| {
-                                one.producer.map(|(pid, pseq)| (pid, pseq, one.sequence))
-                            })
-                            .collect();
-                        coordinator_dedup.lock().await.record_batch(&batch).await?;
+                    let entry = JournalEntry::from(&one);
+                    journal.append_batch(std::slice::from_ref(&entry)).await?;
+                    if let Some((pid, pseq)) = one.producer {
+                        coordinator_dedup
+                            .lock()
+                            .await
+                            .record_batch(&[(pid, pseq, one.sequence)])
+                            .await?;
                     }
                     if let Some(metrics) = &coordinator_metrics {
                         metrics.inc(&metrics.journal_batches);
-                        for _ in &retired_now {
-                            metrics.inc(&metrics.records_retired);
-                        }
+                        metrics.inc(&metrics.records_retired);
                     }
-                    for one in &retired_now {
-                        coordinator_visibility.advance_sequence(
-                            one.completion.partition,
-                            one.completion.visible_end,
-                            one.sequence,
-                        );
+                    coordinator_visibility.advance_sequence(
+                        one.completion.partition,
+                        one.completion.visible_end,
+                        one.sequence,
+                    );
+                    if let Some(resp) = one.resp {
+                        let _ = resp.send(IngressAck {
+                            global_sequence: one.sequence,
+                            status: 0,
+                        });
                     }
-                    let retired_count = retired_now.len() as u64;
-                    for one in retired_now {
-                        if let Some(resp) = one.resp {
-                            let _ = resp.send(IngressAck {
-                                global_sequence: one.sequence,
-                                status: 0,
-                            });
-                        }
-                    }
-                    retired_total += retired_count;
+                    retired_total += 1;
                 }
-                coordinator_notify.notify_waiters();
-            }
-            loop {
-                let next = {
-                    let mut guard = lock_buffer(&coordinator_buffer);
-                    guard.retire_next()
+                lock_buffer(&coordinator_buffer).finish()?;
+                Ok::<u64, DispatchError>(retired_total)
+            });
+            let mut first_error: Option<DispatchError> = None;
+            let mut sequence = start_sequence;
+            let mut ingress_rx = ingress_rx;
+            'ingress: while let Some(message) = ingress_rx.recv().await {
+                // Dedup check happens in the single ingress task (no race).
+                if let Some((pid, pseq)) = message.producer {
+                    let mut dedup_guard = dedup.lock().await;
+                    let verdict = dedup_guard.check(pid, pseq);
+                    drop(dedup_guard);
+                    match verdict {
+                        DedupVerdict::Duplicate { global_sequence } => {
+                            if let Some(resp) = message.resp {
+                                let _ = resp.send(IngressAck {
+                                    global_sequence,
+                                    status: 1,
+                                });
+                            }
+                            if let Some(m) = &config.metrics {
+                                m.inc(&m.duplicate_produces);
+                            }
+                            continue;
+                        }
+                        DedupVerdict::OutOfOrder { .. } => {
+                            if let Some(resp) = message.resp {
+                                let _ = resp.send(IngressAck {
+                                    global_sequence: u64::MAX,
+                                    status: 2,
+                                });
+                            }
+                            if let Some(m) = &config.metrics {
+                                m.inc(&m.out_of_order_produces);
+                            }
+                            continue;
+                        }
+                        DedupVerdict::Accept => {}
+                    }
+                }
+                let lane = lane_for_key(&message.key, lane_txs.len());
+                let current = sequence;
+                let generation = loop {
+                    let notified = retire_notify.notified();
+                    tokio::pin!(notified);
+                    let admission = lock_buffer(&buffer).try_admit(current);
+                    match admission {
+                        Ok(admission) => break admission.generation,
+                        Err(ReorderError::WindowFull { .. }) => {
+                            notified.await;
+                        }
+                        Err(e) => {
+                            first_error = Some(e.into());
+                            break 'ingress;
+                        }
+                    }
                 };
-                let Some(one) = next else { break };
-                let entry = JournalEntry::from(&one);
-                journal.append_batch(std::slice::from_ref(&entry)).await?;
-                if let Some((pid, pseq)) = one.producer {
-                    coordinator_dedup
-                        .lock()
-                        .await
-                        .record_batch(&[(pid, pseq, one.sequence)])
-                        .await?;
+                if let Some(metrics) = &config.metrics {
+                    metrics.inc(&metrics.records_admitted);
                 }
-                if let Some(metrics) = &coordinator_metrics {
-                    metrics.inc(&metrics.journal_batches);
-                    metrics.inc(&metrics.records_retired);
+                if let Some(next) = current.checked_add(1) {
+                    sequence = next;
                 }
-                coordinator_visibility.advance_sequence(
-                    one.completion.partition,
-                    one.completion.visible_end,
-                    one.sequence,
-                );
-                if let Some(resp) = one.resp {
-                    let _ = resp.send(IngressAck {
-                        global_sequence: one.sequence,
-                        status: 0,
-                    });
-                }
-                retired_total += 1;
-            }
-            lock_buffer(&coordinator_buffer).finish()?;
-            Ok::<u64, DispatchError>(retired_total)
-        });
-        let mut first_error: Option<DispatchError> = None;
-        let mut sequence = start_sequence;
-        let mut ingress_rx = ingress_rx;
-        'ingress: while let Some(message) = ingress_rx.recv().await {
-            // Dedup check happens in the single ingress task (no race).
-            if let Some((pid, pseq)) = message.producer {
-                let mut dedup_guard = dedup.lock().await;
-                let verdict = dedup_guard.check(pid, pseq);
-                drop(dedup_guard);
-                match verdict {
-                    DedupVerdict::Duplicate { global_sequence } => {
-                        if let Some(resp) = message.resp {
-                            let _ = resp.send(IngressAck {
-                                global_sequence,
-                                status: 1,
-                            });
-                        }
-                        if let Some(m) = &config.metrics {
-                            m.inc(&m.duplicate_produces);
-                        }
-                        continue;
-                    }
-                    DedupVerdict::OutOfOrder { .. } => {
-                        if let Some(resp) = message.resp {
-                            let _ = resp.send(IngressAck {
-                                global_sequence: u64::MAX,
-                                status: 2,
-                            });
-                        }
-                        if let Some(m) = &config.metrics {
-                            m.inc(&m.out_of_order_produces);
-                        }
-                        continue;
-                    }
-                    DedupVerdict::Accept => {}
+                if lane_txs[lane]
+                    .send(SequencedMessage {
+                        sequence: current,
+                        generation,
+                        key: message.key,
+                        value: message.value,
+                        producer: message.producer,
+                        resp: message.resp,
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
                 }
             }
-            let lane = lane_for_key(&message.key, lane_txs.len());
-            let current = sequence;
-            let generation = loop {
-                let notified = retire_notify.notified();
-                tokio::pin!(notified);
-                let admission = lock_buffer(&buffer).try_admit(current);
-                match admission {
-                    Ok(admission) => break admission.generation,
-                    Err(ReorderError::WindowFull { .. }) => {
-                        notified.await;
+            drop(lane_txs);
+            let mut outcomes = Vec::with_capacity(lane_handles.len());
+            for handle in lane_handles {
+                match handle.await {
+                    Ok(Ok(outcome)) => outcomes.push(outcome),
+                    Ok(Err(e)) => {
+                        if first_error.is_none() {
+                            first_error = Some(e.into());
+                        }
                     }
                     Err(e) => {
-                        first_error = Some(e.into());
-                        break 'ingress;
+                        if first_error.is_none() {
+                            first_error =
+                                Some(StorageError::Io(io::Error::other(e.to_string())).into());
+                        }
                     }
                 }
-            };
-            if let Some(metrics) = &config.metrics {
-                metrics.inc(&metrics.records_admitted);
             }
-            if let Some(next) = current.checked_add(1) {
-                sequence = next;
-            }
-            if lane_txs[lane]
-                .send(SequencedMessage {
-                    sequence: current,
-                    generation,
-                    key: message.key,
-                    value: message.value,
-                    producer: message.producer,
-                    resp: message.resp,
-                })
-                .await
-                .is_err()
-            {
-                break;
-            }
-        }
-        drop(lane_txs);
-        let mut outcomes = Vec::with_capacity(lane_handles.len());
-        for handle in lane_handles {
-            match handle.await {
-                Ok(Ok(outcome)) => outcomes.push(outcome),
+            match coordinator_handle.await {
+                Ok(Ok(_)) => {}
                 Ok(Err(e)) => {
                     if first_error.is_none() {
-                        first_error = Some(e.into());
+                        first_error = Some(e);
                     }
                 }
                 Err(e) => {
@@ -461,25 +628,12 @@ pub fn spawn_dispatcher_v2(
                     }
                 }
             }
-        }
-        match coordinator_handle.await {
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => {
-                if first_error.is_none() {
-                    first_error = Some(e);
-                }
+            match first_error {
+                Some(e) => Err(e),
+                None => Ok(outcomes),
             }
-            Err(e) => {
-                if first_error.is_none() {
-                    first_error = Some(StorageError::Io(io::Error::other(e.to_string())).into());
-                }
-            }
-        }
-        match first_error {
-            Some(e) => Err(e),
-            None => Ok(outcomes),
-        }
-    }))
+        },
+    )))
 }
 
 fn spawn_pipeline(
@@ -487,201 +641,204 @@ fn spawn_pipeline(
     config: DispatcherConfig,
     visibility: Arc<DurableVisibility>,
     ack_tx: Option<mpsc::Sender<Ack>>,
+    health: Arc<PipelineHealth>,
 ) -> io::Result<JoinHandle<Result<Vec<LaneOutcome>, DispatchError>>> {
     config
         .validate()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-    Ok(tokio::spawn(async move {
-        let mut journal = CommitJournal::open(&config.storage_root).await?;
-        tracing::info!(
-            entries = journal.entry_count(),
-            torn_tail_bytes = journal.recovery().torn_tail_truncated_bytes,
-            watermark = ?journal.watermark(),
-            "commit journal recovered"
-        );
-        visibility.seed_from_journal(&journal);
-        let start_sequence = match journal.watermark() {
-            None => 0,
-            Some(watermark) => watermark
-                .checked_add(1)
-                .ok_or(StorageError::SequenceExhausted)?,
-        };
-        let buffer = Arc::new(Mutex::new(ReorderBuffer::new(
-            config.reorder_capacity,
-            start_sequence,
-        )?));
-        let retire_notify = Arc::new(Notify::new());
-        let (completion_tx, mut completion_rx) =
-            mpsc::channel::<CompletionEvent>(config.completion_capacity);
-        let mut lane_txs = Vec::with_capacity(config.lane_count);
-        let mut lane_handles = Vec::with_capacity(config.lane_count);
-        for lane in 0..config.lane_count {
-            let partition = PartitionId(lane as u32);
-            let mut log =
-                SegmentedLog::open(&config.storage_root, partition, config.segment_config).await?;
-            log.truncate_to(journal.visible_end(partition)).await?;
-            let start_offset = log.end_offset();
-            let (tx, rx) = mpsc::channel::<SequencedMessage>(config.lane_capacity);
-            lane_txs.push(tx);
-            let lane_completion_tx = completion_tx.clone();
-            let lane_handle: JoinHandle<Result<LaneOutcome, StorageError>> = tokio::spawn(
-                run_lane(log, partition, start_offset, rx, lane_completion_tx),
+    let supervise_health = health.clone();
+    let supervise_metrics = config.metrics.clone();
+    Ok(tokio::spawn(supervise(
+        supervise_health,
+        supervise_metrics,
+        async move {
+            let mut journal = CommitJournal::open(&config.storage_root).await?;
+            tracing::info!(
+                entries = journal.entry_count(),
+                torn_tail_bytes = journal.recovery().torn_tail_truncated_bytes,
+                watermark = ?journal.watermark(),
+                "commit journal recovered"
             );
-            lane_handles.push(lane_handle);
-        }
-        drop(completion_tx);
-        let coordinator_buffer = buffer.clone();
-        let coordinator_notify = retire_notify.clone();
-        let coordinator_visibility = visibility.clone();
-        let coordinator_metrics = config.metrics.clone();
-        let commit_config = config.commit;
-        let coordinator_handle = tokio::spawn(async move {
-            let mut retired_total: u64 = 0;
-            while let Some(first) = completion_rx.recv().await {
-                let mut events = vec![first];
-                if events.len() < commit_config.max_batch {
-                    if commit_config.max_wait.is_zero() {
-                        loop {
-                            if events.len() >= commit_config.max_batch {
-                                break;
-                            }
-                            match completion_rx.try_recv() {
-                                Ok(event) => events.push(event),
-                                Err(_) => break,
-                            }
-                        }
-                    } else {
-                        while events.len() < commit_config.max_batch {
-                            match tokio::time::timeout(commit_config.max_wait, completion_rx.recv())
-                                .await
-                            {
-                                Ok(Some(event)) => events.push(event),
-                                _ => break,
-                            }
-                        }
+            visibility.seed_from_journal(&journal);
+            let start_sequence = match journal.watermark() {
+                None => 0,
+                Some(watermark) => watermark
+                    .checked_add(1)
+                    .ok_or(StorageError::SequenceExhausted)?,
+            };
+            let buffer = Arc::new(Mutex::new(ReorderBuffer::new(
+                config.reorder_capacity,
+                start_sequence,
+            )?));
+            let retire_notify = Arc::new(Notify::new());
+            let (completion_tx, mut completion_rx) =
+                mpsc::channel::<CompletionEvent>(config.completion_capacity);
+            let mut lane_txs = Vec::with_capacity(config.lane_count);
+            let mut lane_handles = Vec::with_capacity(config.lane_count);
+            for lane in 0..config.lane_count {
+                let partition = PartitionId(lane as u32);
+                let mut log =
+                    SegmentedLog::open(&config.storage_root, partition, config.segment_config)
+                        .await?;
+                log.truncate_to(journal.visible_end(partition)).await?;
+                let start_offset = log.end_offset();
+                let (tx, rx) = mpsc::channel::<SequencedMessage>(config.lane_capacity);
+                lane_txs.push(tx);
+                let lane_completion_tx = completion_tx.clone();
+                let lane_handle: JoinHandle<Result<LaneOutcome, StorageError>> = tokio::spawn(
+                    run_lane(log, partition, start_offset, rx, lane_completion_tx),
+                );
+                lane_handles.push(lane_handle);
+            }
+            drop(completion_tx);
+            let coordinator_buffer = buffer.clone();
+            let coordinator_notify = retire_notify.clone();
+            let coordinator_visibility = visibility.clone();
+            let coordinator_metrics = config.metrics.clone();
+            let commit_config = config.commit;
+            let coordinator_handle = tokio::spawn(async move {
+                let mut retired_total: u64 = 0;
+                while let Some(first) = completion_rx.recv().await {
+                    let (events, _closed) =
+                        collect_commit_batch(&commit_config, Some(first), &mut completion_rx).await;
+                    for event in events {
+                        let mut guard = lock_buffer(&coordinator_buffer);
+                        guard.complete(event)?;
                     }
+                    let mut retired_now = Vec::new();
+                    loop {
+                        let next = {
+                            let mut guard = lock_buffer(&coordinator_buffer);
+                            guard.retire_next()
+                        };
+                        let Some(one) = next else { break };
+                        retired_now.push(one);
+                    }
+                    if !retired_now.is_empty() {
+                        let entries: Vec<_> = retired_now.iter().map(JournalEntry::from).collect();
+                        journal.append_batch(&entries).await?;
+                        if let Some(metrics) = &coordinator_metrics {
+                            metrics.inc(&metrics.journal_batches);
+                            for _ in &retired_now {
+                                metrics.inc(&metrics.records_retired);
+                            }
+                        }
+                        for one in &retired_now {
+                            coordinator_visibility.advance_sequence(
+                                one.completion.partition,
+                                one.completion.visible_end,
+                                one.sequence,
+                            );
+                        }
+                        if let Some(ack_sink) = &ack_tx {
+                            for one in &retired_now {
+                                ack_sink
+                                    .send(Ack {
+                                        sequence: one.sequence,
+                                    })
+                                    .await
+                                    .map_err(|_| {
+                                        StorageError::Io(io::Error::other("ack channel closed"))
+                                    })?;
+                            }
+                        }
+                        retired_total += retired_now.len() as u64;
+                    }
+                    coordinator_notify.notify_waiters();
                 }
-                for event in events {
-                    let mut guard = lock_buffer(&coordinator_buffer);
-                    guard.complete(event)?;
-                }
-                let mut retired_now = Vec::new();
                 loop {
                     let next = {
                         let mut guard = lock_buffer(&coordinator_buffer);
                         guard.retire_next()
                     };
                     let Some(one) = next else { break };
-                    retired_now.push(one);
-                }
-                if !retired_now.is_empty() {
-                    let entries: Vec<_> = retired_now.iter().map(JournalEntry::from).collect();
-                    journal.append_batch(&entries).await?;
+                    let entry = JournalEntry::from(&one);
+                    journal.append_batch(std::slice::from_ref(&entry)).await?;
                     if let Some(metrics) = &coordinator_metrics {
                         metrics.inc(&metrics.journal_batches);
-                        for _ in &retired_now {
-                            metrics.inc(&metrics.records_retired);
-                        }
+                        metrics.inc(&metrics.records_retired);
                     }
-                    for one in &retired_now {
-                        coordinator_visibility.advance_sequence(
-                            one.completion.partition,
-                            one.completion.visible_end,
-                            one.sequence,
-                        );
-                    }
+                    coordinator_visibility.advance_sequence(
+                        one.completion.partition,
+                        one.completion.visible_end,
+                        one.sequence,
+                    );
                     if let Some(ack_sink) = &ack_tx {
-                        for one in &retired_now {
-                            ack_sink
-                                .send(Ack {
-                                    sequence: one.sequence,
-                                })
-                                .await
-                                .map_err(|_| {
-                                    StorageError::Io(io::Error::other("ack channel closed"))
-                                })?;
+                        ack_sink
+                            .send(Ack {
+                                sequence: one.sequence,
+                            })
+                            .await
+                            .map_err(|_| {
+                                StorageError::Io(io::Error::other("ack channel closed"))
+                            })?;
+                    }
+                    retired_total += 1;
+                }
+                lock_buffer(&coordinator_buffer).finish()?;
+                Ok::<u64, DispatchError>(retired_total)
+            });
+            let mut first_error: Option<DispatchError> = None;
+            let mut sequence = start_sequence;
+            'ingress: while let Some(message) = ingress_rx.recv().await {
+                let lane = lane_for_key(&message.key, lane_txs.len());
+                let current = sequence;
+                let generation = loop {
+                    let notified = retire_notify.notified();
+                    tokio::pin!(notified);
+                    let admission = lock_buffer(&buffer).try_admit(current);
+                    match admission {
+                        Ok(admission) => break admission.generation,
+                        Err(ReorderError::WindowFull { .. }) => {
+                            notified.await;
+                        }
+                        Err(e) => {
+                            first_error = Some(e.into());
+                            break 'ingress;
                         }
                     }
-                    retired_total += retired_now.len() as u64;
-                }
-                coordinator_notify.notify_waiters();
-            }
-            loop {
-                let next = {
-                    let mut guard = lock_buffer(&coordinator_buffer);
-                    guard.retire_next()
                 };
-                let Some(one) = next else { break };
-                let entry = JournalEntry::from(&one);
-                journal.append_batch(std::slice::from_ref(&entry)).await?;
-                if let Some(metrics) = &coordinator_metrics {
-                    metrics.inc(&metrics.journal_batches);
-                    metrics.inc(&metrics.records_retired);
+                if let Some(metrics) = &config.metrics {
+                    metrics.inc(&metrics.records_admitted);
                 }
-                coordinator_visibility.advance_sequence(
-                    one.completion.partition,
-                    one.completion.visible_end,
-                    one.sequence,
-                );
-                if let Some(ack_sink) = &ack_tx {
-                    ack_sink
-                        .send(Ack {
-                            sequence: one.sequence,
-                        })
-                        .await
-                        .map_err(|_| StorageError::Io(io::Error::other("ack channel closed")))?;
+                if let Some(next) = current.checked_add(1) {
+                    sequence = next;
                 }
-                retired_total += 1;
+                let sequenced = SequencedMessage {
+                    sequence: current,
+                    generation,
+                    key: message.key,
+                    value: message.value,
+                    producer: None,
+                    resp: None,
+                };
+                if lane_txs[lane].send(sequenced).await.is_err() {
+                    break;
+                }
             }
-            lock_buffer(&coordinator_buffer).finish()?;
-            Ok::<u64, DispatchError>(retired_total)
-        });
-        let mut first_error: Option<DispatchError> = None;
-        let mut sequence = start_sequence;
-        'ingress: while let Some(message) = ingress_rx.recv().await {
-            let lane = lane_for_key(&message.key, lane_txs.len());
-            let current = sequence;
-            let generation = loop {
-                let notified = retire_notify.notified();
-                tokio::pin!(notified);
-                let admission = lock_buffer(&buffer).try_admit(current);
-                match admission {
-                    Ok(admission) => break admission.generation,
-                    Err(ReorderError::WindowFull { .. }) => {
-                        notified.await;
+            drop(lane_txs);
+            let mut outcomes = Vec::with_capacity(lane_handles.len());
+            for handle in lane_handles {
+                match handle.await {
+                    Ok(Ok(outcome)) => outcomes.push(outcome),
+                    Ok(Err(e)) => {
+                        if first_error.is_none() {
+                            first_error = Some(e.into());
+                        }
                     }
                     Err(e) => {
-                        first_error = Some(e.into());
-                        break 'ingress;
+                        if first_error.is_none() {
+                            first_error =
+                                Some(StorageError::Io(io::Error::other(e.to_string())).into());
+                        }
                     }
                 }
-            };
-            if let Some(metrics) = &config.metrics {
-                metrics.inc(&metrics.records_admitted);
             }
-            if let Some(next) = current.checked_add(1) {
-                sequence = next;
-            }
-            let sequenced = SequencedMessage {
-                sequence: current,
-                generation,
-                key: message.key,
-                value: message.value,
-                producer: None,
-                resp: None,
-            };
-            if lane_txs[lane].send(sequenced).await.is_err() {
-                break;
-            }
-        }
-        drop(lane_txs);
-        let mut outcomes = Vec::with_capacity(lane_handles.len());
-        for handle in lane_handles {
-            match handle.await {
-                Ok(Ok(outcome)) => outcomes.push(outcome),
+            match coordinator_handle.await {
+                Ok(Ok(_)) => {}
                 Ok(Err(e)) => {
                     if first_error.is_none() {
-                        first_error = Some(e.into());
+                        first_error = Some(e);
                     }
                 }
                 Err(e) => {
@@ -691,23 +848,10 @@ fn spawn_pipeline(
                     }
                 }
             }
-        }
-        match coordinator_handle.await {
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => {
-                if first_error.is_none() {
-                    first_error = Some(e);
-                }
+            match first_error {
+                Some(e) => Err(e),
+                None => Ok(outcomes),
             }
-            Err(e) => {
-                if first_error.is_none() {
-                    first_error = Some(StorageError::Io(io::Error::other(e.to_string())).into());
-                }
-            }
-        }
-        match first_error {
-            Some(e) => Err(e),
-            None => Ok(outcomes),
-        }
-    }))
+        },
+    )))
 }

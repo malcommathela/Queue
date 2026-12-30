@@ -1,5 +1,7 @@
 use chronos_mq::commit::{DurableVisibility, IngressMessage};
-use chronos_mq::dispatcher::{spawn_dispatcher_v2, DispatcherConfig, DEFAULT_INGRESS_CAPACITY};
+use chronos_mq::dispatcher::{
+    spawn_dispatcher_v2_supervised, DispatcherConfig, PipelineHealth, DEFAULT_INGRESS_CAPACITY,
+};
 use chronos_mq::frame::{FrameLimits, RawMessage};
 use chronos_mq::metrics::Metrics;
 use chronos_mq::server::{run_server_with_config, ServerConfig, V2Broker};
@@ -61,7 +63,13 @@ async fn main() -> io::Result<()> {
     };
     let lane_count = config.lane_count;
     let segment_config = config.segment_config;
-    let dispatcher = spawn_dispatcher_v2(ingress_rx, config, visibility.clone())?;
+    // Supervision (Issue #12): one health flag for the whole pipeline.
+    // Any fatal lane/coordinator/dispatcher failure marks it failed; the
+    // supervisor below stops admission (server shutdown) immediately, so
+    // no new producer can be acked after durability became uncertain.
+    let health = Arc::new(PipelineHealth::new());
+    let dispatcher =
+        spawn_dispatcher_v2_supervised(ingress_rx, config, visibility.clone(), health.clone())?;
     let server_config = ServerConfig {
         limits: FrameLimits::default(),
         max_connections: env_usize("CHRONOS_MAX_CONNECTIONS").unwrap_or(128),
@@ -76,12 +84,20 @@ async fn main() -> io::Result<()> {
         }),
     };
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let supervisor_health = health.clone();
+    let supervisor_shutdown = shutdown_tx.clone();
+    let supervisor = tokio::spawn(async move {
+        supervisor_health.failed().await;
+        tracing::error!("pipeline failure: stopping admission");
+        let _ = supervisor_shutdown.send(true);
+    });
     tokio::select! {
         result = run_server_with_config(listener, legacy_tx, server_config, shutdown_rx) => result?,
         _ = tokio::signal::ctrl_c() => {
             let _ = shutdown_tx.send(true);
         }
     }
+    supervisor.abort();
     let lanes = dispatcher
         .await
         .map_err(io::Error::other)?
