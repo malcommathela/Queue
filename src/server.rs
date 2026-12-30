@@ -1,9 +1,17 @@
+use crate::commit::{DurableVisibility, IngressAck, IngressMessage};
+use crate::consumer::{load_committed, persist_committed, GroupId, VisibilityBoundary};
 use crate::frame::{read_frame, FrameError, FrameLimits, RawMessage};
 use crate::metrics::Metrics;
+use crate::netproto::{
+    encode_produce_ack, parse_commit, parse_fetch, parse_produce, read_v2_frame, ProduceAck,
+    ACK_ERROR, OP_COMMIT_OFFSET, OP_FETCH, OP_PRODUCE,
+};
+use crate::storage::{LogOffset, LogReader, PartitionId, SegmentConfig};
 use std::io;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::AsyncRead;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::task::JoinHandle;
@@ -14,6 +22,9 @@ pub struct ServerConfig {
     pub max_connections: usize,
     pub idle_timeout: Option<Duration>,
     pub metrics: Option<Arc<Metrics>>,
+    /// Enables protocol v2 (produce acks / fetch / commit over TCP) when
+    /// present. `None` keeps the legacy fire-and-forget v1 behaviour.
+    pub v2: Option<V2Broker>,
 }
 
 impl Default for ServerConfig {
@@ -23,8 +34,19 @@ impl Default for ServerConfig {
             max_connections: 128,
             idle_timeout: None,
             metrics: None,
+            v2: None,
         }
     }
+}
+
+/// Shared state for protocol v2 connections.
+#[derive(Clone)]
+pub struct V2Broker {
+    pub ingress_tx: mpsc::Sender<IngressMessage>,
+    pub storage_root: PathBuf,
+    pub segment_config: SegmentConfig,
+    pub visibility: Arc<DurableVisibility>,
+    pub lane_count: usize,
 }
 
 pub async fn handle_connection<R>(
@@ -114,18 +136,339 @@ async fn handle_tcp_connection(
     }
     let _permit = permit;
     let metrics = config.metrics.clone();
-    let _ = handle_connection_with_options(
-        stream,
-        ingress_tx,
-        config.limits,
-        shutdown,
-        config.idle_timeout,
-        metrics.clone(),
-    )
-    .await;
+    if config.v2.is_some() {
+        let (read_half, write_half) = stream.into_split();
+        let _ = handle_v2_connection(
+            BufReader::new(read_half),
+            write_half,
+            ingress_tx,
+            config.clone(),
+            shutdown,
+        )
+        .await;
+    } else {
+        let _ = handle_connection_with_options(
+            stream,
+            ingress_tx,
+            config.limits,
+            shutdown,
+            config.idle_timeout,
+            metrics.clone(),
+        )
+        .await;
+    }
     if let Some(metrics) = &metrics {
         metrics.dec(&metrics.active_connections);
     }
+}
+
+/// Protocol v2 connection: peeks the first byte of each frame to dispatch
+/// between v1 bare frames (forwarded fire-and-forget to the legacy ingress)
+/// and v2 opcode frames (produce-with-ack, fetch, commit-offset).
+async fn handle_v2_connection<R, W>(
+    mut reader: BufReader<R>,
+    mut writer: W,
+    legacy_tx: mpsc::Sender<RawMessage>,
+    config: ServerConfig,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<u64, FrameError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWriteExt + Unpin,
+{
+    let broker = config.v2.clone().expect("v2 enabled");
+    let metrics = config.metrics.clone();
+    let mut handled: u64 = 0;
+    loop {
+        if *shutdown.borrow() {
+            return Ok(handled);
+        }
+        // Peek the first byte: v2 opcodes are >= 0x10, a v1 frame-length
+        // prefix for any frame < 16 MiB starts with 0x00.
+        let first = {
+            let peek_read = async {
+                match reader.fill_buf().await {
+                    Ok([]) => PeekResult::Eof,
+                    Ok(buf) => PeekResult::Byte(buf[0]),
+                    Err(e) => PeekResult::Err(e),
+                }
+            };
+            let peeked = if let Some(timeout) = config.idle_timeout {
+                tokio::select! {
+                    _ = shutdown.changed() => return Ok(handled),
+                    _ = tokio::time::sleep(timeout) => {
+                        if let Some(m) = &metrics { m.inc(&m.idle_timeouts); }
+                        return Ok(handled);
+                    }
+                    result = peek_read => result,
+                }
+            } else {
+                tokio::select! {
+                    _ = shutdown.changed() => return Ok(handled),
+                    result = peek_read => result,
+                }
+            };
+            match peeked {
+                PeekResult::Eof => return Ok(handled),
+                PeekResult::Err(e) => return Err(FrameError::Io(e)),
+                PeekResult::Byte(b) => b,
+            }
+        };
+        if is_v2_opcode(first) {
+            let frame = match read_v2_frame(&mut reader).await {
+                Ok(Some(frame)) => frame,
+                Ok(None) => return Ok(handled),
+                Err(e) => {
+                    if let Some(m) = &metrics {
+                        m.inc(&m.frames_rejected);
+                    }
+                    return Err(e);
+                }
+            };
+            if let Some(m) = &metrics {
+                m.inc(&m.frames_received);
+            }
+            match frame.opcode {
+                OP_PRODUCE => {
+                    handled += 1;
+                    let ack = handle_v2_produce(&broker, &frame.body, &metrics, &mut shutdown)
+                        .await
+                        .unwrap_or(ProduceAck {
+                            producer_id: 0,
+                            producer_seq: 0,
+                            global_sequence: u64::MAX,
+                            status: ACK_ERROR,
+                        });
+                    let bytes = encode_produce_ack(&ack);
+                    if writer.write_all(&bytes).await.is_err() {
+                        return Ok(handled);
+                    }
+                }
+                OP_FETCH => {
+                    handled += 1;
+                    if let Some(m) = &metrics {
+                        m.inc(&m.fetch_requests);
+                    }
+                    match handle_v2_fetch(&broker, &frame.body).await {
+                        Ok(bytes) => {
+                            if writer.write_all(&bytes).await.is_err() {
+                                return Ok(handled);
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "fetch failed, closing connection");
+                            return Err(FrameError::Io(io::Error::other(e.to_string())));
+                        }
+                    }
+                }
+                OP_COMMIT_OFFSET => {
+                    handled += 1;
+                    match handle_v2_commit(&broker, &frame.body).await {
+                        Ok(bytes) => {
+                            if writer.write_all(&bytes).await.is_err() {
+                                return Ok(handled);
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "commit failed, closing connection");
+                            return Err(FrameError::Io(io::Error::other(e.to_string())));
+                        }
+                    }
+                }
+                _ => {
+                    if let Some(m) = &metrics {
+                        m.inc(&m.frames_rejected);
+                    }
+                    return Err(FrameError::Io(io::Error::other("unknown v2 opcode")));
+                }
+            }
+        } else {
+            // Legacy v1 frame on a v2 connection: forward fire-and-forget.
+            let message = match read_frame(&mut reader, &config.limits).await {
+                Ok(Some(message)) => message,
+                Ok(None) => return Ok(handled),
+                Err(e) => {
+                    if let Some(m) = &metrics {
+                        m.inc(&m.frames_rejected);
+                    }
+                    return Err(e);
+                }
+            };
+            if let Some(m) = &metrics {
+                m.inc(&m.frames_received);
+            }
+            let sent = tokio::select! {
+                _ = shutdown.changed() => return Ok(handled),
+                result = legacy_tx.send(message) => result,
+            };
+            if sent.is_err() {
+                if let Some(m) = &metrics {
+                    m.inc(&m.receiver_closed);
+                }
+                return Err(FrameError::ReceiverClosed);
+            }
+            handled += 1;
+        }
+    }
+}
+
+enum PeekResult {
+    Eof,
+    Byte(u8),
+    Err(io::Error),
+}
+
+fn is_v2_opcode(byte: u8) -> bool {
+    matches!(byte, OP_PRODUCE | OP_FETCH | OP_COMMIT_OFFSET)
+}
+
+async fn handle_v2_produce(
+    broker: &V2Broker,
+    body: &[u8],
+    metrics: &Option<Arc<Metrics>>,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Option<ProduceAck> {
+    let (producer_id, producer_seq, key, value) = match parse_produce(body) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            tracing::warn!(error = %e, "invalid v2 produce frame");
+            if let Some(m) = metrics {
+                m.inc(&m.frames_rejected);
+            }
+            return Some(ProduceAck {
+                producer_id: 0,
+                producer_seq: 0,
+                global_sequence: u64::MAX,
+                status: ACK_ERROR,
+            });
+        }
+    };
+    let (resp_tx, resp_rx) = tokio::sync::oneshot::channel::<IngressAck>();
+    let message = IngressMessage {
+        key,
+        value,
+        producer: Some((producer_id, producer_seq)),
+        resp: Some(resp_tx),
+    };
+    let sent = tokio::select! {
+        _ = shutdown.changed() => return None,
+        result = broker.ingress_tx.send(message) => result,
+    };
+    if sent.is_err() {
+        if let Some(m) = metrics {
+            m.inc(&m.receiver_closed);
+        }
+        return Some(ProduceAck {
+            producer_id,
+            producer_seq,
+            global_sequence: u64::MAX,
+            status: ACK_ERROR,
+        });
+    }
+    match resp_rx.await {
+        Ok(ack) => Some(ProduceAck {
+            producer_id,
+            producer_seq,
+            global_sequence: ack.global_sequence,
+            status: ack.status,
+        }),
+        Err(_) => Some(ProduceAck {
+            producer_id,
+            producer_seq,
+            global_sequence: u64::MAX,
+            status: ACK_ERROR,
+        }),
+    }
+}
+
+async fn handle_v2_fetch(broker: &V2Broker, body: &[u8]) -> Result<Vec<u8>, String> {
+    let (partition_id, from, group, max_records) = parse_fetch(body).map_err(|e| e.to_string())?;
+    let partition = PartitionId(partition_id);
+    let start = match from {
+        u64::MAX => {
+            let group_name = group
+                .as_deref()
+                .ok_or("group required for committed fetch")?;
+            let group_id = GroupId::new(group_name).map_err(|e| e.to_string())?;
+            load_committed(&broker.storage_root, &group_id, partition)
+                .await
+                .map_err(|e| e.to_string())?
+        }
+        offset => LogOffset(offset),
+    };
+    let visible_end = broker.visibility.visible_end(partition);
+    let mut out = Vec::with_capacity(5 + 4 + 8 + 4);
+    out.push(crate::netproto::OP_FETCH_RESPONSE);
+    // Placeholder for length; patched after records are encoded.
+    out.extend_from_slice(&[0u8; 4]);
+    out.extend_from_slice(&partition_id.to_be_bytes());
+    let header_end = out.len() + 8 + 4;
+    out.extend_from_slice(&[0u8; 8]); // next_offset placeholder
+    out.extend_from_slice(&[0u8; 4]); // record_count placeholder
+    let mut next_offset = start;
+    let mut count: u32 = 0;
+    if start < visible_end {
+        let mut reader = LogReader::open(
+            &broker.storage_root,
+            partition,
+            broker.segment_config,
+            start,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        while count < max_records {
+            if reader.next_offset() >= visible_end {
+                break;
+            }
+            match reader.next_record().await {
+                Ok(Some(record)) => {
+                    out.extend_from_slice(&record.producer_sequence.to_be_bytes());
+                    out.extend_from_slice(&record.offset.0.to_be_bytes());
+                    out.extend_from_slice(&(record.key.len() as u16).to_be_bytes());
+                    out.extend_from_slice(&(record.value.len() as u32).to_be_bytes());
+                    out.extend_from_slice(&record.key);
+                    out.extend_from_slice(&record.value);
+                    next_offset = record.offset.inc();
+                    count += 1;
+                }
+                Ok(None) => break,
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+    }
+    let body_len = (out.len() - 5) as u32;
+    out[1..5].copy_from_slice(&body_len.to_be_bytes());
+    out[9..17].copy_from_slice(&next_offset.0.to_be_bytes());
+    out[17..21].copy_from_slice(&count.to_be_bytes());
+    let _ = header_end;
+    Ok(out)
+}
+
+async fn handle_v2_commit(broker: &V2Broker, body: &[u8]) -> Result<Vec<u8>, String> {
+    let (partition_id, offset, group_name) = parse_commit(body).map_err(|e| e.to_string())?;
+    let partition = PartitionId(partition_id);
+    let group_id = GroupId::new(&group_name).map_err(|e| e.to_string())?;
+    let committed = LogOffset(offset);
+    let visible_end = broker.visibility.visible_end(partition);
+    let current = load_committed(&broker.storage_root, &group_id, partition)
+        .await
+        .map_err(|e| e.to_string())?;
+    let encode_ack = |status: u8, off: LogOffset| -> Vec<u8> {
+        let mut out = Vec::with_capacity(5 + 4 + 8 + 1);
+        out.push(crate::netproto::OP_COMMIT_ACK);
+        out.extend_from_slice(&((4 + 8 + 1) as u32).to_be_bytes());
+        out.extend_from_slice(&partition_id.to_be_bytes());
+        out.extend_from_slice(&off.0.to_be_bytes());
+        out.push(status);
+        out
+    };
+    if committed < current || committed > visible_end {
+        return Ok(encode_ack(1, current));
+    }
+    persist_committed(&broker.storage_root, &group_id, partition, committed)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(encode_ack(0, committed))
 }
 
 pub async fn run_server(

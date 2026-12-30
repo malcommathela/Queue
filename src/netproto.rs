@@ -1,0 +1,467 @@
+//! TCP protocol v2: producer acks with identity/dedup + consumer fetch.
+//!
+//! Wire format (all integers big-endian). Every frame starts with a 1-byte
+//! opcode followed by a 4-byte length of the rest, then the body:
+//!
+//! Produce (client -> broker), opcode 0x10:
+//!   producer_id: u16 | producer_seq: u64 | key_len: u16 | value_len: u32
+//!   key bytes | value bytes
+//!
+//! ProduceAck (broker -> client), opcode 0x11:
+//!   producer_id: u16 | producer_seq: u64 | global_sequence: u64 | status: u8
+//!   status: 0 = committed (durable), 1 = duplicate (already committed,
+//!   global_sequence is the original), 2 = out-of-order (producer_seq is
+//!   ahead of the next expected; nothing was stored), 3 = error
+//!
+//! Fetch (client -> broker), opcode 0x20:
+//!   partition: u32 | from_offset: u64 (u64::MAX = committed group offset)
+//!   group_len: u16 | max_records: u32 | group bytes (may be empty when
+//!   from_offset is explicit)
+//!
+//! FetchResponse (broker -> client), opcode 0x21:
+//!   partition: u32 | next_offset: u64 | record_count: u32
+//!   records... each: sequence: u64 | offset: u64 | key_len: u16 |
+//!   value_len: u32 | key | value
+//!
+//! CommitOffset (client -> broker), opcode 0x30:
+//!   partition: u32 | offset: u64 | group_len: u16 | group bytes
+//!
+//! CommitAck (broker -> client), opcode 0x31:
+//!   partition: u32 | committed: u64 | status: u8 (0 ok, 1 error)
+//!
+//! Protocol v1 (bare produce frames, see frame.rs) remains accepted on the
+//! same listener for backwards compatibility; v1 frames are distinguished
+//! by their first byte: v2 opcodes are all >= 0x10 while a v1 frame length
+//! prefix's first byte is 0x00 for any frame < 16 MiB (max frame is 1 MiB),
+//! so the two never collide after buffering the first 5 bytes... in
+//! practice the server peeks the first byte via a buffered reader.
+
+use crate::frame::FrameError;
+use crate::storage::crc32;
+use std::collections::HashMap;
+use std::io;
+use std::path::{Path, PathBuf};
+use tokio::fs::File;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+pub const OP_PRODUCE: u8 = 0x10;
+pub const OP_PRODUCE_ACK: u8 = 0x11;
+pub const OP_FETCH: u8 = 0x20;
+pub const OP_FETCH_RESPONSE: u8 = 0x21;
+pub const OP_COMMIT_OFFSET: u8 = 0x30;
+pub const OP_COMMIT_ACK: u8 = 0x31;
+
+pub const MAX_V2_BODY: usize = 1 << 20;
+pub const MAX_GROUP_LEN: usize = 64;
+pub const MAX_FETCH_RECORDS: u32 = 1024;
+
+pub const ACK_COMMITTED: u8 = 0;
+pub const ACK_DUPLICATE: u8 = 1;
+pub const ACK_OUT_OF_ORDER: u8 = 2;
+pub const ACK_ERROR: u8 = 3;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProduceRequest {
+    pub producer_id: u16,
+    pub producer_seq: u64,
+    pub key_len: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct ProduceAck {
+    pub producer_id: u16,
+    pub producer_seq: u64,
+    pub global_sequence: u64,
+    pub status: u8,
+}
+
+pub fn encode_produce(producer_id: u16, producer_seq: u64, key: &[u8], value: &[u8]) -> Vec<u8> {
+    let body_len = 2 + 8 + 2 + 4 + key.len() + value.len();
+    let mut out = Vec::with_capacity(1 + 4 + body_len);
+    out.push(OP_PRODUCE);
+    out.extend_from_slice(&(body_len as u32).to_be_bytes());
+    out.extend_from_slice(&producer_id.to_be_bytes());
+    out.extend_from_slice(&producer_seq.to_be_bytes());
+    out.extend_from_slice(&(key.len() as u16).to_be_bytes());
+    out.extend_from_slice(&(value.len() as u32).to_be_bytes());
+    out.extend_from_slice(key);
+    out.extend_from_slice(value);
+    out
+}
+
+pub fn encode_fetch(
+    partition: u32,
+    from_offset: u64,
+    group: Option<&str>,
+    max_records: u32,
+) -> Vec<u8> {
+    let group_bytes = group.map(|g| g.as_bytes()).unwrap_or(&[]);
+    let body_len = 4 + 8 + 2 + 4 + group_bytes.len();
+    let mut out = Vec::with_capacity(1 + 4 + body_len);
+    out.push(OP_FETCH);
+    out.extend_from_slice(&(body_len as u32).to_be_bytes());
+    out.extend_from_slice(&partition.to_be_bytes());
+    out.extend_from_slice(&from_offset.to_be_bytes());
+    out.extend_from_slice(&(group_bytes.len() as u16).to_be_bytes());
+    out.extend_from_slice(&max_records.to_be_bytes());
+    out.extend_from_slice(group_bytes);
+    out
+}
+
+pub fn encode_commit_offset(partition: u32, offset: u64, group: &str) -> Vec<u8> {
+    let body_len = 4 + 8 + 2 + group.len();
+    let mut out = Vec::with_capacity(1 + 4 + body_len);
+    out.push(OP_COMMIT_OFFSET);
+    out.extend_from_slice(&(body_len as u32).to_be_bytes());
+    out.extend_from_slice(&partition.to_be_bytes());
+    out.extend_from_slice(&offset.to_be_bytes());
+    out.extend_from_slice(&(group.len() as u16).to_be_bytes());
+    out.extend_from_slice(group.as_bytes());
+    out
+}
+
+pub fn encode_produce_ack(ack: &ProduceAck) -> Vec<u8> {
+    let body_len = 2 + 8 + 8 + 1;
+    let mut out = Vec::with_capacity(1 + 4 + body_len);
+    out.push(OP_PRODUCE_ACK);
+    out.extend_from_slice(&(body_len as u32).to_be_bytes());
+    out.extend_from_slice(&ack.producer_id.to_be_bytes());
+    out.extend_from_slice(&ack.producer_seq.to_be_bytes());
+    out.extend_from_slice(&ack.global_sequence.to_be_bytes());
+    out.push(ack.status);
+    out
+}
+
+fn be_u16(b: &[u8]) -> u16 {
+    u16::from_be_bytes(b[..2].try_into().unwrap())
+}
+fn be_u32(b: &[u8]) -> u32 {
+    u32::from_be_bytes(b[..4].try_into().unwrap())
+}
+fn be_u64(b: &[u8]) -> u64 {
+    u64::from_be_bytes(b[..8].try_into().unwrap())
+}
+
+pub struct V2Frame {
+    pub opcode: u8,
+    pub body: Vec<u8>,
+}
+
+/// Reads one v2 frame. Returns Ok(None) on clean EOF at a frame boundary.
+pub async fn read_v2_frame<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<Option<V2Frame>, FrameError> {
+    let mut op = [0u8; 1];
+    let n = fill(reader, &mut op).await?;
+    if n == 0 {
+        return Ok(None);
+    }
+    let mut len = [0u8; 4];
+    if fill(reader, &mut len).await? < 4 {
+        return Err(FrameError::TruncatedHeader);
+    }
+    let body_len = be_u32(&len) as usize;
+    if body_len > MAX_V2_BODY {
+        return Err(FrameError::FrameTooLarge {
+            frame_len: body_len,
+            max: MAX_V2_BODY,
+        });
+    }
+    let mut body = vec![0u8; body_len];
+    if body_len > 0 && fill(reader, &mut body).await? < body_len {
+        return Err(FrameError::TruncatedBody);
+    }
+    Ok(Some(V2Frame {
+        opcode: op[0],
+        body,
+    }))
+}
+
+async fn fill<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    buf: &mut [u8],
+) -> Result<usize, FrameError> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]).await {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(FrameError::Io(e)),
+        }
+    }
+    Ok(filled)
+}
+
+pub fn parse_produce(body: &[u8]) -> Result<(u16, u64, Vec<u8>, Vec<u8>), FrameError> {
+    if body.len() < 16 {
+        return Err(FrameError::InvalidFrameLength {
+            frame_len: body.len(),
+        });
+    }
+    let producer_id = be_u16(&body[0..2]);
+    let producer_seq = be_u64(&body[2..10]);
+    let key_len = be_u16(&body[10..12]) as usize;
+    let value_len = be_u32(&body[12..16]) as usize;
+    if key_len == 0 {
+        return Err(FrameError::EmptyKey);
+    }
+    if 16usize
+        .checked_add(key_len)
+        .and_then(|n| n.checked_add(value_len))
+        != Some(body.len())
+    {
+        return Err(FrameError::InconsistentLengths {
+            frame_len: body.len(),
+            key_len,
+            value_len,
+        });
+    }
+    let key = body[16..16 + key_len].to_vec();
+    let value = body[16 + key_len..].to_vec();
+    Ok((producer_id, producer_seq, key, value))
+}
+
+pub fn parse_fetch(body: &[u8]) -> Result<(u32, u64, Option<String>, u32), FrameError> {
+    if body.len() < 18 {
+        return Err(FrameError::InvalidFrameLength {
+            frame_len: body.len(),
+        });
+    }
+    let partition = be_u32(&body[0..4]);
+    let from = be_u64(&body[4..12]);
+    let group_len = be_u16(&body[12..14]) as usize;
+    let max_records = be_u32(&body[14..18]);
+    if 18 + group_len != body.len() || group_len > MAX_GROUP_LEN {
+        return Err(FrameError::InconsistentLengths {
+            frame_len: body.len(),
+            key_len: group_len,
+            value_len: max_records as usize,
+        });
+    }
+    let group = if group_len == 0 {
+        None
+    } else {
+        Some(String::from_utf8_lossy(&body[18..]).into_owned())
+    };
+    if from == u64::MAX && group.is_none() {
+        return Err(FrameError::EmptyKey);
+    }
+    if max_records == 0 || max_records > MAX_FETCH_RECORDS {
+        return Err(FrameError::InvalidFrameLength {
+            frame_len: max_records as usize,
+        });
+    }
+    Ok((partition, from, group, max_records))
+}
+
+pub fn parse_commit(body: &[u8]) -> Result<(u32, u64, String), FrameError> {
+    if body.len() < 14 {
+        return Err(FrameError::InvalidFrameLength {
+            frame_len: body.len(),
+        });
+    }
+    let partition = be_u32(&body[0..4]);
+    let offset = be_u64(&body[4..12]);
+    let group_len = be_u16(&body[12..14]) as usize;
+    if group_len == 0 || group_len > MAX_GROUP_LEN || 14 + group_len != body.len() {
+        return Err(FrameError::InconsistentLengths {
+            frame_len: body.len(),
+            key_len: group_len,
+            value_len: 0,
+        });
+    }
+    Ok((
+        partition,
+        offset,
+        String::from_utf8_lossy(&body[14..]).into_owned(),
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Producer dedup state, persisted in a small append-only journal next to the
+// commit journal. Each entry maps (producer_id, producer_seq) -> global
+// sequence and is synced BEFORE the ProduceAck is sent, so a duplicate
+// retry after a crash still resolves to the original global sequence.
+// Only the last committed seq per producer is strictly required; we keep the
+// full map in memory (bounded by number of records — same order as storage)
+// and the journal is replayed on open to rebuild it.
+// ---------------------------------------------------------------------------
+
+const DEDUP_FILE: &str = "producer-dedup.journal";
+const DEDUP_VERSION: u8 = 1;
+/// len(4) + version(1) + crc(4) + producer_id(2) + producer_seq(8) + global(8)
+pub const DEDUP_ENTRY_BYTES: usize = 4 + 1 + 4 + 2 + 8 + 8;
+
+fn encode_dedup_entry(producer_id: u16, producer_seq: u64, global: u64) -> Vec<u8> {
+    let after_len = DEDUP_ENTRY_BYTES - 4;
+    let mut crc_data = Vec::with_capacity(after_len - 4);
+    crc_data.push(DEDUP_VERSION);
+    crc_data.extend_from_slice(&producer_id.to_be_bytes());
+    crc_data.extend_from_slice(&producer_seq.to_be_bytes());
+    crc_data.extend_from_slice(&global.to_be_bytes());
+    let crc = crc32(&crc_data);
+    let mut out = Vec::with_capacity(DEDUP_ENTRY_BYTES);
+    out.extend_from_slice(&(after_len as u32).to_be_bytes());
+    out.extend_from_slice(&crc_data[..1]);
+    out.extend_from_slice(&crc.to_be_bytes());
+    out.extend_from_slice(&crc_data[1..]);
+    out
+}
+
+#[derive(Debug)]
+pub enum DedupVerdict {
+    /// New record: caller should admit it, then call `record`.
+    Accept,
+    /// Already committed: ack with the original global sequence.
+    Duplicate { global_sequence: u64 },
+    /// producer_seq is ahead of expected (gap): store nothing.
+    OutOfOrder { expected: u64 },
+}
+
+pub struct DedupStore {
+    #[allow(dead_code)]
+    path: PathBuf,
+    file: Option<File>,
+    last_seq: HashMap<u16, u64>,
+    by_seq: HashMap<(u16, u64), u64>,
+}
+
+impl DedupStore {
+    pub async fn open(root: &Path) -> Result<Self, crate::storage::StorageError> {
+        use crate::storage::StorageError;
+        tokio::fs::create_dir_all(root).await?;
+        let path = root.join(DEDUP_FILE);
+        let existed = path.exists();
+        let mut store = Self {
+            path: path.clone(),
+            file: None,
+            last_seq: HashMap::new(),
+            by_seq: HashMap::new(),
+        };
+        if !existed {
+            File::create(&path).await?;
+            store.file = Some(
+                tokio::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&path)
+                    .await?,
+            );
+            return Ok(store);
+        }
+        let file_len = tokio::fs::metadata(&path).await?.len();
+        let mut file = File::open(&path).await?;
+        let mut offset: u64 = 0;
+        let mut torn: Option<u64> = None;
+        while offset < file_len {
+            if file_len - offset < DEDUP_ENTRY_BYTES as u64 {
+                torn = Some(offset);
+                break;
+            }
+            let mut buf = [0u8; DEDUP_ENTRY_BYTES];
+            let mut filled = 0;
+            while filled < buf.len() {
+                match file.read(&mut buf[filled..]).await {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            if filled < buf.len() {
+                torn = Some(offset);
+                break;
+            }
+            let is_final = offset + DEDUP_ENTRY_BYTES as u64 >= file_len;
+            let entry_len = be_u32(&buf[0..4]) as usize;
+            let version = buf[4];
+            let stored_crc = be_u32(&buf[5..9]);
+            let mut crc_data = Vec::with_capacity(DEDUP_ENTRY_BYTES - 9);
+            crc_data.push(version);
+            crc_data.extend_from_slice(&buf[9..]);
+            if entry_len != DEDUP_ENTRY_BYTES - 4
+                || version != DEDUP_VERSION
+                || crc32(&crc_data) != stored_crc
+            {
+                if is_final {
+                    torn = Some(offset);
+                    break;
+                }
+                return Err(StorageError::Corruption {
+                    path: path.clone(),
+                    byte_offset: offset,
+                    reason: "producer dedup journal corrupt",
+                });
+            }
+            let producer_id = be_u16(&buf[9..11]);
+            let producer_seq = be_u64(&buf[11..19]);
+            let global = be_u64(&buf[19..27]);
+            store.by_seq.insert((producer_id, producer_seq), global);
+            let last = store.last_seq.entry(producer_id).or_insert(0);
+            if producer_seq > *last {
+                *last = producer_seq;
+            }
+            offset += DEDUP_ENTRY_BYTES as u64;
+        }
+        if let Some(valid_end) = torn {
+            let f = tokio::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .await?;
+            f.set_len(valid_end).await?;
+            f.sync_all().await?;
+        }
+        store.file = Some(
+            tokio::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .await?,
+        );
+        Ok(store)
+    }
+
+    /// Check a producer sequence. On `Accept` the sequence is *reserved*
+    /// in memory (advancing the expected cursor) so pipelined sends from
+    /// the same producer validate in order before the coordinator records
+    /// the durable mapping. A reservation is not durable: after a crash
+    /// only `record`ed mappings survive, and unacked retries re-accept.
+    /// Assumes at most one in-flight message per producer otherwise.
+    pub fn check(&mut self, producer_id: u16, producer_seq: u64) -> DedupVerdict {
+        if let Some(global) = self.by_seq.get(&(producer_id, producer_seq)) {
+            return DedupVerdict::Duplicate {
+                global_sequence: *global,
+            };
+        }
+        let expected = self
+            .last_seq
+            .get(&producer_id)
+            .map(|l| l.saturating_add(1))
+            .unwrap_or(0);
+        if producer_seq != expected {
+            return DedupVerdict::OutOfOrder { expected };
+        }
+        self.last_seq.insert(producer_id, producer_seq);
+        DedupVerdict::Accept
+    }
+
+    /// Persist (write + sync) the mapping. Must be called after the record's
+    /// global sequence is durable and before its ack is sent.
+    pub async fn record(
+        &mut self,
+        producer_id: u16,
+        producer_seq: u64,
+        global: u64,
+    ) -> Result<(), crate::storage::StorageError> {
+        let bytes = encode_dedup_entry(producer_id, producer_seq, global);
+        let file = self.file.as_mut().expect("dedup file open");
+        file.write_all(&bytes).await?;
+        file.sync_all().await?;
+        self.by_seq.insert((producer_id, producer_seq), global);
+        self.last_seq.insert(producer_id, producer_seq);
+        Ok(())
+    }
+
+    pub fn last_seq(&self, producer_id: u16) -> Option<u64> {
+        self.last_seq.get(&producer_id).copied()
+    }
+}

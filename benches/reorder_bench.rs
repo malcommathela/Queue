@@ -6,6 +6,15 @@ use std::collections::BTreeMap;
 const WINDOW: usize = 1024;
 const BATCHES: u64 = 200;
 
+fn ev(seq: u64, gen: u64, c: Completion) -> chronos_mq::reorder::CompletionEvent {
+    chronos_mq::reorder::CompletionEvent {
+        sequence: seq,
+        generation: gen,
+        completion: c,
+        producer: None,
+        resp: None,
+    }
+}
 fn completion(seq: u64) -> Completion {
     Completion {
         partition: PartitionId((seq % 4) as u32),
@@ -22,7 +31,7 @@ fn ring_in_order(c: &mut Criterion) {
                 for seq in start..start + WINDOW as u64 {
                     let admission = buffer.try_admit(seq).unwrap();
                     buffer
-                        .complete(seq, admission.generation, completion(seq))
+                        .complete(ev(seq, admission.generation, completion(seq)))
                         .unwrap();
                     black_box(buffer.retire_next());
                 }
@@ -69,7 +78,7 @@ fn ring_reverse_window(c: &mut Criterion) {
                 for offset in (0..WINDOW as u64).rev() {
                     let seq = start + offset;
                     buffer
-                        .complete(seq, generations[offset as usize], completion(seq))
+                        .complete(ev(seq, generations[offset as usize], completion(seq)))
                         .unwrap();
                 }
                 for _ in 0..WINDOW {

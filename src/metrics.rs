@@ -13,6 +13,10 @@ pub struct Metrics {
     pub idle_timeouts: AtomicU64,
     /// Gauge: connections currently holding a semaphore permit.
     pub active_connections: AtomicU64,
+    pub duplicate_produces: AtomicU64,
+    pub out_of_order_produces: AtomicU64,
+    pub fetch_requests: AtomicU64,
+    pub fetch_records_served: AtomicU64,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -31,6 +35,10 @@ pub struct MetricsSnapshot {
     pub in_flight: u64,
     /// admitted records not yet retired at snapshot time.
     pub lag_records: u64,
+    pub duplicate_produces: u64,
+    pub out_of_order_produces: u64,
+    pub fetch_requests: u64,
+    pub fetch_records_served: u64,
 }
 
 impl Metrics {
@@ -130,6 +138,10 @@ impl Metrics {
             active_connections: self.active_connections.load(Ordering::Relaxed),
             in_flight: lag,
             lag_records: lag,
+            duplicate_produces: self.duplicate_produces.load(Ordering::Relaxed),
+            out_of_order_produces: self.out_of_order_produces.load(Ordering::Relaxed),
+            fetch_requests: self.fetch_requests.load(Ordering::Relaxed),
+            fetch_records_served: self.fetch_records_served.load(Ordering::Relaxed),
         }
     }
 }

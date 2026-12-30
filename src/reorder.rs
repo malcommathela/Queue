@@ -7,11 +7,15 @@ pub struct Completion {
     pub visible_end: LogOffset,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Debug)]
 pub struct CompletionEvent {
     pub sequence: u64,
     pub generation: u64,
     pub completion: Completion,
+    /// Producer identity carried alongside (v2 dedup); not part of the
+    /// slot state — the coordinator pairs it with the retired sequence.
+    pub producer: Option<(u16, u64)>,
+    pub resp: Option<tokio::sync::oneshot::Sender<crate::commit::IngressAck>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -19,10 +23,12 @@ pub struct Admission {
     pub generation: u64,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Debug)]
 pub struct Retired {
     pub sequence: u64,
     pub completion: Completion,
+    pub producer: Option<(u16, u64)>,
+    pub resp: Option<tokio::sync::oneshot::Sender<crate::commit::IngressAck>>,
 }
 
 #[derive(Debug)]
@@ -94,14 +100,14 @@ impl fmt::Display for ReorderError {
 
 impl std::error::Error for ReorderError {}
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Debug)]
 enum SlotState {
     Empty,
     Pending,
-    Completed(Completion),
+    Completed(CompletionEvent),
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 struct Slot {
     sequence: u64,
     generation: u64,
@@ -133,7 +139,7 @@ impl ReorderBuffer {
             return Err(ReorderError::InvalidCapacity);
         }
         Ok(Self {
-            slots: vec![Slot::empty(); capacity],
+            slots: (0..capacity).map(|_| Slot::empty()).collect(),
             capacity,
             base_sequence: start_sequence,
             next_admission: None,
@@ -180,7 +186,7 @@ impl ReorderBuffer {
             });
         }
         let index = self.slot_index(sequence);
-        if self.slots[index].state != SlotState::Empty {
+        if !matches!(self.slots[index].state, SlotState::Empty) {
             return Err(ReorderError::WindowFull {
                 sequence,
                 base_sequence: self.base_sequence,
@@ -202,12 +208,9 @@ impl ReorderBuffer {
         Ok(Admission { generation })
     }
 
-    pub fn complete(
-        &mut self,
-        sequence: u64,
-        generation: u64,
-        completion: Completion,
-    ) -> Result<(), ReorderError> {
+    pub fn complete(&mut self, event: CompletionEvent) -> Result<(), ReorderError> {
+        let sequence = event.sequence;
+        let generation = event.generation;
         let index = self.slot_index(sequence);
         let slot = &mut self.slots[index];
         match slot.state {
@@ -227,7 +230,7 @@ impl ReorderBuffer {
                         found_generation: generation,
                     });
                 }
-                slot.state = SlotState::Completed(completion);
+                slot.state = SlotState::Completed(event);
                 Ok(())
             }
         }
@@ -240,10 +243,13 @@ impl ReorderBuffer {
         if slot.sequence != sequence {
             return None;
         }
-        let SlotState::Completed(completion) = slot.state else {
+        if !matches!(slot.state, SlotState::Completed(_)) {
             return None;
+        }
+        let SlotState::Completed(event) = std::mem::replace(&mut slot.state, SlotState::Empty)
+        else {
+            unreachable!("checked Completed above");
         };
-        *slot = Slot::empty();
         self.outstanding = self.outstanding.saturating_sub(1);
         if sequence == u64::MAX {
             self.exhausted = true;
@@ -252,7 +258,9 @@ impl ReorderBuffer {
         }
         Some(Retired {
             sequence,
-            completion,
+            completion: event.completion,
+            producer: event.producer,
+            resp: event.resp,
         })
     }
 
