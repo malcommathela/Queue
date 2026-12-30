@@ -1,3 +1,4 @@
+pub mod commit;
 pub mod consumer;
 pub mod dispatcher;
 pub mod frame;
