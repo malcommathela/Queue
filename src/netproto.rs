@@ -461,6 +461,30 @@ impl DedupStore {
         Ok(())
     }
 
+    /// Persist a whole retirement batch of mappings with ONE write+sync.
+    /// Same durability rule as `record`: every mapping in the batch is
+    /// durable before this returns, and callers ack only after it returns.
+    pub async fn record_batch(
+        &mut self,
+        entries: &[(u16, u64, u64)],
+    ) -> Result<(), crate::storage::StorageError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut buf = Vec::with_capacity(entries.len() * DEDUP_ENTRY_BYTES);
+        for &(producer_id, producer_seq, global) in entries {
+            buf.extend_from_slice(&encode_dedup_entry(producer_id, producer_seq, global));
+        }
+        let file = self.file.as_mut().expect("dedup file open");
+        file.write_all(&buf).await?;
+        file.sync_all().await?;
+        for &(producer_id, producer_seq, global) in entries {
+            self.by_seq.insert((producer_id, producer_seq), global);
+            self.last_seq.insert(producer_id, producer_seq);
+        }
+        Ok(())
+    }
+
     pub fn last_seq(&self, producer_id: u16) -> Option<u64> {
         self.last_seq.get(&producer_id).copied()
     }

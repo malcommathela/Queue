@@ -11,12 +11,15 @@ disk** — with matched workload shape:
 
 ## Results
 
-| Metric | chronos-mq | NATS JetStream (file storage) | Ratio |
+Measured in two sessions (background load on this host varies; treat any
+single session's absolute NATS figures as ±3× noisy, chronos-mq's much less so):
+
+| Metric | chronos-mq (per-record lane sync) | chronos-mq (batched lane syncs) | NATS JetStream (file storage) |
 |---|---:|---:|---:|
-| Throughput | ~3,200 rec/s | ~80,000–92,000 rec/s | ~1 : 26 |
-| p50 produce→ack | ~10–13 ms | ~1.0 ms | ~11× |
-| p95 | ~31 ms | ~1.2–1.6 ms | ~22× |
-| p99 | ~38–46 ms | ~1.5–2.0 ms | ~22× |
+| Throughput | ~3,200 rec/s | **~6,100 rec/s** | ~27,000–92,000 rec/s |
+| p50 produce→ack | ~10–13 ms | ~7–10 ms | ~1.0–2.9 ms |
+| p95 | ~31 ms | ~14–28 ms | ~1.2–5.3 ms |
+| p99 | ~38–46 ms | ~21–38 ms | ~1.5–12 ms |
 
 chronos-mq figures: `cargo bench --bench end_to_end_bench` (12 iterations,
 2,000 records each, in-process TCP + `spawn_dispatcher_with_acks`).
@@ -56,14 +59,25 @@ their non-durable modes.
 
 ## Optimization path (preserving the durability contract)
 
-1. **Batch lane syncs via group commit**: let a lane append several records,
-   then one `sync_all`, then complete all of them (the coordinator already
-   batches the journal sync — the lane side is the remaining per-record sync).
-2. **Batch dedup journal writes** the same way: one sync per retirement batch
-   instead of per record (the mapping is still durable before any ack in the
-   batch leaves).
-3. Re-run this comparison after each step; target parity class is
-   "one flush per batch per file", matching JetStream's structure.
+Done (this session): **batched lane syncs + batched dedup writes.**
+Each lane worker now appends up to 64 queued records, performs one segment
+`sync_all`, and only then publishes the batch's completions
+(`run_lane` in `src/dispatcher.rs`); the v2 coordinator persists a whole
+retirement batch of dedup mappings with one write+sync
+(`DedupStore::record_batch`). Ordering is unchanged — append → sync →
+complete → journal sync → dedup sync → ack — just amortized. Result above:
+~3,200 → ~6,100 rec/s (≈1.9×), p95 ~31 ms → ~15–19 ms typical. The full
+90-test suite passes unchanged, including the restart/dedup e2e tests.
+
+Remaining gap vs JetStream (~5–15× in the same session): chronos-mq still
+pays **three flushes per batch** (lane segment + commit journal + dedup
+journal on the v2 path) and serializes retirements through a single
+coordinator, while JetStream pays one flush per ack batch on one file.
+Next steps if pursued: collapse the journal itself to `fdatasync`-only
+metadata where safe, and/or piggyback dedup entries onto the commit journal
+so one sync covers both. The bench above (`end_to_end_bench`) exercises the
+v1-ack path (lane + journal syncs, no dedup file), so the v2 path's third
+flush is not in these numbers.
 
 ## Caveats
 

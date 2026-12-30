@@ -11,6 +11,66 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinHandle;
 
+/// Lane append batching: a lane worker appends up to this many queued
+/// records, then performs ONE segment `sync_all` covering the whole batch,
+/// and only then publishes the completions. Per-record syncing made every
+/// record pay a full flush (~1ms+ on Windows); batching preserves the exact
+/// durability ordering (append → sync → complete → journal → ack) while
+/// amortizing the flush. The bound keeps a single tail record from waiting
+/// behind an unbounded drain.
+const LANE_APPEND_BATCH: usize = 64;
+
+/// Runs one lane worker: appends records to `log`, syncing the active
+/// segment once per batch before publishing that batch's completions.
+async fn run_lane(
+    mut log: SegmentedLog,
+    partition: PartitionId,
+    start_offset: LogOffset,
+    mut rx: mpsc::Receiver<SequencedMessage>,
+    completion_tx: mpsc::Sender<CompletionEvent>,
+) -> Result<LaneOutcome, StorageError> {
+    while let Some(first) = rx.recv().await {
+        let mut batch: Vec<(SequencedMessage, LogOffset)> = Vec::with_capacity(LANE_APPEND_BATCH);
+        let position = log.append(first.sequence, &first.key, &first.value).await?;
+        batch.push((first, position.offset));
+        while batch.len() < LANE_APPEND_BATCH {
+            match rx.try_recv() {
+                Ok(record) => {
+                    let position = log
+                        .append(record.sequence, &record.key, &record.value)
+                        .await?;
+                    batch.push((record, position.offset));
+                }
+                Err(_) => break,
+            }
+        }
+        // One sync covers every append above; completions are published only
+        // after it returns, preserving append → sync → complete ordering.
+        log.sync_active().await?;
+        for (record, offset) in batch {
+            let event = CompletionEvent {
+                sequence: record.sequence,
+                generation: record.generation,
+                completion: Completion {
+                    partition,
+                    visible_end: offset.inc(),
+                },
+                producer: record.producer,
+                resp: record.resp,
+            };
+            completion_tx
+                .send(event)
+                .await
+                .map_err(|_| StorageError::Io(io::Error::other("completion channel closed")))?;
+        }
+    }
+    Ok(LaneOutcome {
+        partition,
+        end_offset: log.end_offset(),
+        records_appended: log.end_offset().0.saturating_sub(start_offset.0),
+    })
+}
+
 #[derive(Debug)]
 pub struct SequencedMessage {
     pub sequence: u64,
@@ -180,36 +240,12 @@ pub fn spawn_dispatcher_v2(
                 SegmentedLog::open(&config.storage_root, partition, config.segment_config).await?;
             log.truncate_to(journal.visible_end(partition)).await?;
             let start_offset = log.end_offset();
-            let (tx, mut rx) = mpsc::channel::<SequencedMessage>(config.lane_capacity);
+            let (tx, rx) = mpsc::channel::<SequencedMessage>(config.lane_capacity);
             lane_txs.push(tx);
             let lane_completion_tx = completion_tx.clone();
-            let lane_handle: JoinHandle<Result<LaneOutcome, StorageError>> =
-                tokio::spawn(async move {
-                    while let Some(record) = rx.recv().await {
-                        let position = log
-                            .append(record.sequence, &record.key, &record.value)
-                            .await?;
-                        log.sync_active().await?;
-                        let event = CompletionEvent {
-                            sequence: record.sequence,
-                            generation: record.generation,
-                            completion: Completion {
-                                partition,
-                                visible_end: position.offset.inc(),
-                            },
-                            producer: record.producer,
-                            resp: record.resp,
-                        };
-                        lane_completion_tx.send(event).await.map_err(|_| {
-                            StorageError::Io(io::Error::other("completion channel closed"))
-                        })?;
-                    }
-                    Ok(LaneOutcome {
-                        partition,
-                        end_offset: log.end_offset(),
-                        records_appended: log.end_offset().0.saturating_sub(start_offset.0),
-                    })
-                });
+            let lane_handle: JoinHandle<Result<LaneOutcome, StorageError>> = tokio::spawn(
+                run_lane(log, partition, start_offset, rx, lane_completion_tx),
+            );
             lane_handles.push(lane_handle);
         }
         drop(completion_tx);
@@ -261,14 +297,16 @@ pub fn spawn_dispatcher_v2(
                     // 1) durable commit of the records themselves
                     let entries: Vec<_> = retired_now.iter().map(JournalEntry::from).collect();
                     journal.append_batch(&entries).await?;
-                    // 2) durable dedup mapping before any ack leaves
+                    // 2) durable dedup mappings for the whole batch (one sync)
+                    //    before any ack leaves
                     {
-                        let mut guard = coordinator_dedup.lock().await;
-                        for one in &retired_now {
-                            if let Some((pid, pseq)) = one.producer {
-                                guard.record(pid, pseq, one.sequence).await?;
-                            }
-                        }
+                        let batch: Vec<(u16, u64, u64)> = retired_now
+                            .iter()
+                            .filter_map(|one| {
+                                one.producer.map(|(pid, pseq)| (pid, pseq, one.sequence))
+                            })
+                            .collect();
+                        coordinator_dedup.lock().await.record_batch(&batch).await?;
                     }
                     if let Some(metrics) = &coordinator_metrics {
                         metrics.inc(&metrics.journal_batches);
@@ -308,7 +346,7 @@ pub fn spawn_dispatcher_v2(
                     coordinator_dedup
                         .lock()
                         .await
-                        .record(pid, pseq, one.sequence)
+                        .record_batch(&[(pid, pseq, one.sequence)])
                         .await?;
                 }
                 if let Some(metrics) = &coordinator_metrics {
@@ -483,36 +521,12 @@ fn spawn_pipeline(
                 SegmentedLog::open(&config.storage_root, partition, config.segment_config).await?;
             log.truncate_to(journal.visible_end(partition)).await?;
             let start_offset = log.end_offset();
-            let (tx, mut rx) = mpsc::channel::<SequencedMessage>(config.lane_capacity);
+            let (tx, rx) = mpsc::channel::<SequencedMessage>(config.lane_capacity);
             lane_txs.push(tx);
             let lane_completion_tx = completion_tx.clone();
-            let lane_handle: JoinHandle<Result<LaneOutcome, StorageError>> =
-                tokio::spawn(async move {
-                    while let Some(record) = rx.recv().await {
-                        let position = log
-                            .append(record.sequence, &record.key, &record.value)
-                            .await?;
-                        log.sync_active().await?;
-                        let event = CompletionEvent {
-                            sequence: record.sequence,
-                            generation: record.generation,
-                            completion: Completion {
-                                partition,
-                                visible_end: position.offset.inc(),
-                            },
-                            producer: record.producer,
-                            resp: record.resp,
-                        };
-                        lane_completion_tx.send(event).await.map_err(|_| {
-                            StorageError::Io(io::Error::other("completion channel closed"))
-                        })?;
-                    }
-                    Ok(LaneOutcome {
-                        partition,
-                        end_offset: log.end_offset(),
-                        records_appended: log.end_offset().0.saturating_sub(start_offset.0),
-                    })
-                });
+            let lane_handle: JoinHandle<Result<LaneOutcome, StorageError>> = tokio::spawn(
+                run_lane(log, partition, start_offset, rx, lane_completion_tx),
+            );
             lane_handles.push(lane_handle);
         }
         drop(completion_tx);
