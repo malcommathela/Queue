@@ -53,7 +53,7 @@ impl From<ReorderError> for DispatchError {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct DispatcherConfig {
     pub lane_count: usize,
     pub lane_capacity: usize,
@@ -62,6 +62,7 @@ pub struct DispatcherConfig {
     pub reorder_capacity: usize,
     pub completion_capacity: usize,
     pub commit: CommitConfig,
+    pub metrics: Option<Arc<crate::metrics::Metrics>>,
 }
 
 impl Default for DispatcherConfig {
@@ -74,6 +75,7 @@ impl Default for DispatcherConfig {
             reorder_capacity: 1024,
             completion_capacity: 256,
             commit: CommitConfig::default(),
+            metrics: None,
         }
     }
 }
@@ -140,6 +142,12 @@ fn spawn_pipeline(
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
     Ok(tokio::spawn(async move {
         let mut journal = CommitJournal::open(&config.storage_root).await?;
+        tracing::info!(
+            entries = journal.entry_count(),
+            torn_tail_bytes = journal.recovery().torn_tail_truncated_bytes,
+            watermark = ?journal.watermark(),
+            "commit journal recovered"
+        );
         visibility.seed_from_journal(&journal);
         let start_sequence = match journal.watermark() {
             None => 0,
@@ -196,6 +204,7 @@ fn spawn_pipeline(
         let coordinator_buffer = buffer.clone();
         let coordinator_notify = retire_notify.clone();
         let coordinator_visibility = visibility.clone();
+        let coordinator_metrics = config.metrics.clone();
         let commit_config = config.commit;
         let coordinator_handle = tokio::spawn(async move {
             let mut retired_total: u64 = 0;
@@ -239,6 +248,12 @@ fn spawn_pipeline(
                 if !retired_now.is_empty() {
                     let entries: Vec<_> = retired_now.iter().map(JournalEntry::from).collect();
                     journal.append_batch(&entries).await?;
+                    if let Some(metrics) = &coordinator_metrics {
+                        metrics.inc(&metrics.journal_batches);
+                        for _ in &retired_now {
+                            metrics.inc(&metrics.records_retired);
+                        }
+                    }
                     for one in &retired_now {
                         coordinator_visibility.advance_sequence(
                             one.completion.partition,
@@ -270,6 +285,10 @@ fn spawn_pipeline(
                 let Some(one) = next else { break };
                 let entry = JournalEntry::from(&one);
                 journal.append_batch(std::slice::from_ref(&entry)).await?;
+                if let Some(metrics) = &coordinator_metrics {
+                    metrics.inc(&metrics.journal_batches);
+                    metrics.inc(&metrics.records_retired);
+                }
                 coordinator_visibility.advance_sequence(
                     one.completion.partition,
                     one.completion.visible_end,
@@ -308,6 +327,9 @@ fn spawn_pipeline(
                     }
                 }
             };
+            if let Some(metrics) = &config.metrics {
+                metrics.inc(&metrics.records_admitted);
+            }
             if let Some(next) = current.checked_add(1) {
                 sequence = next;
             }
