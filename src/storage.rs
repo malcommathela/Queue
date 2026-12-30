@@ -759,6 +759,134 @@ impl SegmentedLog {
             .unwrap_or(false)
     }
 
+    pub async fn sync_active(&mut self) -> Result<(), StorageError> {
+        if let Some(file) = self.active.as_mut() {
+            file.flush().await?;
+            file.sync_all().await?;
+        }
+        Ok(())
+    }
+
+    pub async fn truncate_to(&mut self, end: LogOffset) -> Result<(), StorageError> {
+        if end > self.end_offset {
+            return Err(StorageError::OffsetOutOfRange {
+                offset: end,
+                end: self.end_offset,
+            });
+        }
+        if end == self.end_offset {
+            return Ok(());
+        }
+        let mut target_segment = 0usize;
+        let mut target_byte: u64 = 0;
+        let mut kept_sequence: Option<u64> = None;
+        let mut remaining = end.0;
+        let mut found = false;
+        for (idx, segment) in self.segments.iter().enumerate() {
+            if remaining == 0 {
+                target_segment = idx;
+                target_byte = 0;
+                found = true;
+                break;
+            }
+            if remaining < segment.record_count {
+                let path = segment.path.clone();
+                let mut file = File::open(&path).await?;
+                let mut last_sequence: Option<u64> = None;
+                let mut byte_pos: u64 = 0;
+                for _ in 0..remaining {
+                    match read_raw_record(
+                        &mut file,
+                        self.config.max_record_size,
+                        &mut last_sequence,
+                    )
+                    .await
+                    {
+                        Ok(Some(record)) => {
+                            byte_pos = byte_pos.saturating_add(record.total_len);
+                        }
+                        Ok(None) => {
+                            return Err(StorageError::Corruption {
+                                path,
+                                byte_offset: byte_pos,
+                                reason: "segment ended before committed end",
+                            })
+                        }
+                        Err(ReadFault::Io(e)) => return Err(e),
+                        Err(ReadFault::Scan(fault)) => return Err(fault_to_error(&path, &fault)),
+                    }
+                }
+                kept_sequence = last_sequence;
+                target_segment = idx;
+                target_byte = byte_pos;
+                found = true;
+                break;
+            }
+            remaining -= segment.record_count;
+            if remaining == 0 {
+                let path = segment.path.clone();
+                let mut file = File::open(&path).await?;
+                let mut last_sequence: Option<u64> = None;
+                let mut byte_pos: u64 = 0;
+                loop {
+                    match read_raw_record(
+                        &mut file,
+                        self.config.max_record_size,
+                        &mut last_sequence,
+                    )
+                    .await
+                    {
+                        Ok(Some(record)) => byte_pos = byte_pos.saturating_add(record.total_len),
+                        Ok(None) => break,
+                        Err(ReadFault::Io(e)) => return Err(e),
+                        Err(ReadFault::Scan(fault)) => return Err(fault_to_error(&path, &fault)),
+                    }
+                }
+                kept_sequence = last_sequence;
+                target_segment = idx;
+                target_byte = byte_pos;
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return Err(StorageError::OffsetOutOfRange {
+                offset: end,
+                end: self.end_offset,
+            });
+        }
+        while self.segments.len() > target_segment + 1 {
+            let removed = self.segments.pop().unwrap();
+            self.active = None;
+            tokio::fs::remove_file(&removed.path).await?;
+        }
+        {
+            self.active = None;
+            let path = self.segments[target_segment].path.clone();
+            let file = tokio::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .await?;
+            file.set_len(target_byte).await?;
+            file.sync_all().await?;
+            self.segments[target_segment].size_bytes = target_byte;
+            self.segments[target_segment].record_count = if end.0 == 0 {
+                0
+            } else {
+                end.0 - self.segments[target_segment].base_offset.0
+            };
+            self.active = Some(
+                tokio::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&path)
+                    .await?,
+            );
+        }
+        self.end_offset = end;
+        self.last_sequence = kept_sequence;
+        Ok(())
+    }
+
     pub async fn append(
         &mut self,
         producer_sequence: u64,
