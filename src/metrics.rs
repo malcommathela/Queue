@@ -1,6 +1,12 @@
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
-#[derive(Debug, Default)]
+/// Number of batch-size histogram buckets (powers of two-ish boundaries).
+pub const BATCH_BUCKETS: usize = 7;
+/// Batch-size bucket upper bounds: 1, 2, 4, 8, 16, 32, 64, >64(last).
+pub const BATCH_BUCKET_BOUNDS: [usize; BATCH_BUCKETS] = [1, 2, 4, 8, 16, 32, 64];
+
+#[derive(Debug)]
 pub struct Metrics {
     pub connections_accepted: AtomicU64,
     pub connections_rejected: AtomicU64,
@@ -19,6 +25,24 @@ pub struct Metrics {
     pub fetch_records_served: AtomicU64,
     /// Fatal pipeline failures (lane/coordinator/storage); >0 ⇒ unhealthy.
     pub pipeline_failures: AtomicU64,
+    // --- Phase 2 (#13) pipeline-stage timing. All are accumulated
+    // (total ns + sample count) only when metrics are attached to the
+    // dispatcher; means are total/count. See `stage_means_us()`.
+    pub lane_append_ns: AtomicU64,
+    pub lane_append_samples: AtomicU64,
+    pub lane_sync_ns: AtomicU64,
+    pub lane_sync_samples: AtomicU64,
+    pub completion_channel_wait_ns: AtomicU64,
+    pub completion_channel_wait_samples: AtomicU64,
+    pub journal_sync_ns: AtomicU64,
+    pub journal_sync_samples: AtomicU64,
+    pub dedup_sync_ns: AtomicU64,
+    pub dedup_sync_samples: AtomicU64,
+    pub lane_batches: AtomicU64,
+    pub lane_batch_records: AtomicU64,
+    pub journal_batch_records_total: AtomicU64,
+    pub lane_batch_size_hist: [AtomicU64; BATCH_BUCKETS],
+    pub journal_batch_size_hist: [AtomicU64; BATCH_BUCKETS],
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -44,12 +68,115 @@ pub struct MetricsSnapshot {
     pub pipeline_failures: u64,
 }
 
+impl Default for Metrics {
+    fn default() -> Self {
+        Self {
+            connections_accepted: AtomicU64::new(0),
+            connections_rejected: AtomicU64::new(0),
+            frames_received: AtomicU64::new(0),
+            frames_rejected: AtomicU64::new(0),
+            receiver_closed: AtomicU64::new(0),
+            records_admitted: AtomicU64::new(0),
+            records_retired: AtomicU64::new(0),
+            journal_batches: AtomicU64::new(0),
+            idle_timeouts: AtomicU64::new(0),
+            active_connections: AtomicU64::new(0),
+            duplicate_produces: AtomicU64::new(0),
+            out_of_order_produces: AtomicU64::new(0),
+            fetch_requests: AtomicU64::new(0),
+            fetch_records_served: AtomicU64::new(0),
+            pipeline_failures: AtomicU64::new(0),
+            lane_append_ns: AtomicU64::new(0),
+            lane_append_samples: AtomicU64::new(0),
+            lane_sync_ns: AtomicU64::new(0),
+            lane_sync_samples: AtomicU64::new(0),
+            completion_channel_wait_ns: AtomicU64::new(0),
+            completion_channel_wait_samples: AtomicU64::new(0),
+            journal_sync_ns: AtomicU64::new(0),
+            journal_sync_samples: AtomicU64::new(0),
+            dedup_sync_ns: AtomicU64::new(0),
+            dedup_sync_samples: AtomicU64::new(0),
+            lane_batches: AtomicU64::new(0),
+            lane_batch_records: AtomicU64::new(0),
+            journal_batch_records_total: AtomicU64::new(0),
+            lane_batch_size_hist: std::array::from_fn(|_| AtomicU64::new(0)),
+            journal_batch_size_hist: std::array::from_fn(|_| AtomicU64::new(0)),
+        }
+    }
+}
+
+fn observe_batch_size(hist: &[AtomicU64; BATCH_BUCKETS], size: usize) {
+    let mut idx = BATCH_BUCKETS - 1;
+    for (i, bound) in BATCH_BUCKET_BOUNDS.iter().enumerate() {
+        if size <= *bound {
+            idx = i;
+            break;
+        }
+    }
+    hist[idx].fetch_add(1, Ordering::Relaxed);
+}
+
+fn snapshot_hist(hist: &[AtomicU64; BATCH_BUCKETS]) -> [u64; BATCH_BUCKETS] {
+    std::array::from_fn(|i| hist[i].load(Ordering::Relaxed))
+}
 impl Metrics {
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Accumulate one stage timing sample (nanoseconds). Cheap: two
+    /// relaxed atomic adds; callers only invoke when metrics are attached.
+    pub fn stage_observe(&self, total_ns: &AtomicU64, samples: &AtomicU64, elapsed: Duration) {
+        total_ns.fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
+        samples.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn observe_lane_batch(&self, size: usize) {
+        self.lane_batches.fetch_add(1, Ordering::Relaxed);
+        self.lane_batch_records
+            .fetch_add(size as u64, Ordering::Relaxed);
+        observe_batch_size(&self.lane_batch_size_hist, size);
+    }
+
+    pub fn observe_journal_batch(&self, size: usize) {
+        self.journal_batch_records_total
+            .fetch_add(size as u64, Ordering::Relaxed);
+        observe_batch_size(&self.journal_batch_size_hist, size);
+    }
+
+    /// Mean stage latencies in microseconds: (lane append, lane sync,
+    /// completion-channel wait per batch, journal sync, dedup sync).
+    pub fn stage_means_us(&self) -> (f64, f64, f64, f64, f64) {
+        fn mean(total: &AtomicU64, samples: &AtomicU64) -> f64 {
+            let n = samples.load(Ordering::Relaxed);
+            if n == 0 {
+                0.0
+            } else {
+                total.load(Ordering::Relaxed) as f64 / n as f64 / 1000.0
+            }
+        }
+        (
+            mean(&self.lane_append_ns, &self.lane_append_samples),
+            mean(&self.lane_sync_ns, &self.lane_sync_samples),
+            mean(
+                &self.completion_channel_wait_ns,
+                &self.completion_channel_wait_samples,
+            ),
+            mean(&self.journal_sync_ns, &self.journal_sync_samples),
+            mean(&self.dedup_sync_ns, &self.dedup_sync_samples),
+        )
+    }
+
+    pub fn lane_batch_hist(&self) -> [u64; BATCH_BUCKETS] {
+        snapshot_hist(&self.lane_batch_size_hist)
+    }
+
+    pub fn journal_batch_hist(&self) -> [u64; BATCH_BUCKETS] {
+        snapshot_hist(&self.journal_batch_size_hist)
+    }
+
     pub fn inc(&self, counter: &AtomicU64) {
+        // (kept for existing call sites)
         counter.fetch_add(1, Ordering::Relaxed);
     }
 

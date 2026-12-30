@@ -1,8 +1,11 @@
-//! End-to-end benchmark: TCP producer -> dispatcher -> lane segment sync ->
-//! commit journal sync -> Ack. Reports throughput plus p50/p95/p99 latency
-//! of the produce-to-ack path. Uses a temp dir; durable syncs included, so
-//! numbers reflect the real (fsync-per-lane + journal) commit protocol —
-//! run on the target disk for meaningful figures. Typical size: 2000 records.
+//! **LEGACY v1 benchmark — NOT the production v2 path.** This bench drives
+//! the v1 `spawn_dispatcher_with_acks` helper (fire-and-forget framing with
+//! channel acks; no producer identity, no dedup persistence). It is kept
+//! only as a clearly-labelled comparison baseline. The production
+//! protocol-v2 benchmark is `benches/v2_production_bench.rs`.
+//!
+//! Reports throughput plus p50/p95/p99 latency of the v1 ack path.
+//! Uses a temp dir; durable syncs included.
 //!
 //! Run: cargo bench --bench end_to_end_bench
 use chronos_mq::commit::{Ack, CommitConfig, DurableVisibility};
