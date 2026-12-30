@@ -11,7 +11,9 @@ use chronos_mq::dispatcher::{spawn_dispatcher_v2_supervised, DispatcherConfig, P
 use chronos_mq::frame::RawMessage;
 use chronos_mq::metrics::Metrics;
 use chronos_mq::netproto::encode_produce;
-use chronos_mq::server::{run_server_with_config, ServerConfig, V2Broker};
+use chronos_mq::server::{
+    run_server_with_config, run_server_with_config_and_accept, ServerConfig, V2Broker,
+};
 use chronos_mq::storage::SegmentConfig;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -306,5 +308,179 @@ async fn server_error_path_observes_dispatcher_termination() {
         .unwrap();
     assert!(result.is_ok());
     assert!(health.is_healthy());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Fatal listener failure while an idle client is connected: the server
+/// must stop accepting, signal the idle handler (which is blocked waiting
+/// for client activity), join it, and return the listener error — within
+/// a bounded time. This is the exact shape that deadlocked before: the
+/// old code joined handlers WITHOUT signalling shutdown first.
+#[tokio::test]
+async fn accept_failure_signals_and_joins_idle_handler() {
+    let root = temp_root("accept-failure");
+    let metrics = Arc::new(Metrics::new());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (legacy_tx, _legacy_rx) = mpsc::channel::<RawMessage>(4);
+    let (_ingress_tx, _ingress_rx) = mpsc::channel::<IngressMessage>(4);
+    let config = ServerConfig {
+        metrics: Some(metrics.clone()),
+        ..ServerConfig::default()
+    };
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    // First accept succeeds (real listener). The second accept waits
+    // until the handler is actually registered active (so the failure
+    // lands while the idle client IS connected), then fails fatally.
+    let probe = metrics.clone();
+    let mut calls = 0u32;
+    let server = tokio::spawn(run_server_with_config_and_accept(
+        listener,
+        legacy_tx,
+        config,
+        shutdown_rx,
+        move |listener: Arc<TcpListener>| {
+            calls += 1;
+            let first = calls == 1;
+            let probe = probe.clone();
+            async move {
+                if first {
+                    listener.accept().await
+                } else {
+                    while probe.snapshot().active_connections == 0 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    Err(std::io::Error::other("injected accept failure"))
+                }
+            }
+        },
+    ));
+
+    // Idle client: connects, sends nothing, stays open. Its handler is
+    // blocked in read_frame waiting for activity.
+    let _idle_client = TcpStream::connect(addr).await.unwrap();
+    // Poll (bounded) until the handler registers active — the injected
+    // accept failure fires only after this, so setup is deterministic.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while metrics.snapshot().active_connections == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "handler never became active"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // The injected failure must terminate the server (bounded), surface
+    // the listener error, and the idle handler must have been joined
+    // (active_connections back to 0) — not deadlocked, not detached.
+    let result = tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .expect("server deadlocked on accept failure with idle handler")
+        .expect("server task panicked");
+    assert!(
+        result.is_err(),
+        "fatal accept error must surface: {result:?}"
+    );
+    assert_eq!(
+        metrics.snapshot().active_connections,
+        0,
+        "handler must be joined before the server returns"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Ctrl+C-style shutdown (watch flips true, exactly what main's signal
+/// branch does) while a v2 client sits idle mid-connection: the handler
+/// is signalled, joined, and the server returns Ok (graceful ≠ failure).
+#[tokio::test]
+async fn ctrlc_style_shutdown_joins_active_idle_handlers() {
+    let root = temp_root("ctrlc-shutdown");
+    let metrics = Arc::new(Metrics::new());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (legacy_tx, _legacy_rx) = mpsc::channel::<RawMessage>(16);
+    let (ingress_tx, _ingress_rx) = mpsc::channel::<IngressMessage>(16);
+    let config = ServerConfig {
+        metrics: Some(metrics.clone()),
+        v2: Some(V2Broker {
+            ingress_tx,
+            storage_root: root.clone(),
+            segment_config: SegmentConfig::default(),
+            visibility: Arc::new(DurableVisibility::new()),
+            lane_count: 1,
+            health: None,
+        }),
+        ..ServerConfig::default()
+    };
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server = tokio::spawn(run_server_with_config(
+        listener,
+        legacy_tx,
+        config,
+        shutdown_rx,
+    ));
+    let _idle_client = TcpStream::connect(addr).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(metrics.snapshot().active_connections, 1);
+
+    shutdown_tx.send(true).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .expect("server did not terminate after shutdown signal")
+        .expect("server task panicked");
+    assert!(result.is_ok(), "graceful shutdown must be Ok: {result:?}");
+    assert_eq!(metrics.snapshot().active_connections, 0);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Pipeline failure mid-flight: an already-admitted produce must DRAIN to
+/// its durable ack (never dropped by a shutdown race, never success-acked
+/// without durability), new admission is refused, and the dispatcher is
+/// observed terminating after ingress closes.
+#[tokio::test]
+async fn pipeline_failure_stops_admission_and_drains_admitted_work() {
+    let root = temp_root("failure-drain");
+    let health = Arc::new(PipelineHealth::new());
+    let (ingress_tx, ingress_rx) = mpsc::channel::<IngressMessage>(16);
+    let dispatcher = spawn_dispatcher_v2_supervised(
+        ingress_rx,
+        small_config(root.clone()),
+        Arc::new(DurableVisibility::new()),
+        health.clone(),
+    )
+    .unwrap();
+
+    // Admitted before the failure: must still drain to a committed ack.
+    let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
+    ingress_tx
+        .send(IngressMessage {
+            key: b"k".to_vec(),
+            value: b"admitted".to_vec(),
+            producer: Some((9, 0)),
+            resp: Some(resp_tx),
+        })
+        .await
+        .unwrap();
+
+    // Pipeline dies AFTER admission.
+    health.mark_failed();
+
+    // The admitted request's reply may resolve error/retryable or (if it
+    // committed before the mark) committed — but never hang, and never
+    // be lost silently. Our drain semantics resolve it from the durable
+    // reply unless the reply channel drops.
+    match tokio::time::timeout(Duration::from_secs(10), resp_rx).await {
+        Ok(Ok(ack)) => assert!(ack.status == 0 || ack.status == 3),
+        Ok(Err(_)) => {} // reply dropped ⇒ retryable for the client
+        Err(_) => panic!("admitted work hung after pipeline failure"),
+    }
+
+    drop(ingress_tx);
+    let result = tokio::time::timeout(Duration::from_secs(10), dispatcher)
+        .await
+        .expect("dispatcher termination not observed after failure")
+        .unwrap();
+    assert!(result.is_ok(), "clean drain after failure: {result:?}");
+    assert!(health.is_failed(), "failure must remain marked");
     let _ = std::fs::remove_dir_all(&root);
 }

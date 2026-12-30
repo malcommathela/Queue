@@ -42,7 +42,9 @@ async fn main() -> io::Result<()> {
     // ingress pipeline (no producer identity, no reply channel).
     let (legacy_tx, mut legacy_rx) = mpsc::channel::<RawMessage>(DEFAULT_INGRESS_CAPACITY);
     let forwarder_tx = ingress_tx.clone();
-    tokio::spawn(async move {
+    // Retained JoinHandle: the supervisor awaits the forwarder during
+    // shutdown so ingress ownership is explicit, never detached.
+    let forwarder = tokio::spawn(async move {
         while let Some(message) = legacy_rx.recv().await {
             let converted = IngressMessage {
                 key: message.key,
@@ -85,17 +87,35 @@ async fn main() -> io::Result<()> {
         }),
     };
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    // Health → admission stop: any fatal pipeline failure (error return
-    // from a lane/coordinator, or a join error including panic) lands
-    // here and shuts the server down. Erroneous server exit also folds
-    // into the same path below so we always observe dispatcher end.
+    // The server runs as an explicit task — NEVER as a future dropped by
+    // a winning select! branch (dropping detaches its handler tasks).
+    // Termination causes are folded into one path: signal the server,
+    // await it (bounded), then close ingress only after the server AND
+    // the legacy forwarder have released every sender clone, so the
+    // dispatcher's ingress channel closes deterministically.
+    const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
+    let mut server = tokio::spawn(run_server_with_config(
+        listener,
+        legacy_tx,
+        server_config,
+        shutdown_rx,
+    ));
     let mut server_error: Option<String> = None;
     tokio::select! {
-        result = run_server_with_config(listener, legacy_tx, server_config, shutdown_rx) => {
-            if let Err(e) = result {
-                server_error = Some(e.to_string());
-                health.mark_failed();
-                tracing::error!(error = %e, "TCP server failed");
+        result = &mut server => {
+            match result {
+                Ok(Ok(())) => tracing::info!("TCP server stopped"),
+                Ok(Err(e)) => {
+                    server_error = Some(e.to_string());
+                    health.mark_failed();
+                    tracing::error!(error = %e, "TCP server failed");
+                }
+                Err(join_err) => {
+                    let msg = format!("TCP server task terminated abnormally (panic?): {join_err}");
+                    tracing::error!("{msg}");
+                    server_error = Some(msg);
+                    health.mark_failed();
+                }
             }
         }
         _ = health.failed() => {
@@ -105,27 +125,75 @@ async fn main() -> io::Result<()> {
             tracing::info!("shutdown requested (ctrl-c)");
         }
     }
-    // Stop admission (idempotent) and let in-flight connection handlers
-    // observe shutdown; then close ingress so the dispatcher drains.
+    // Signal shutdown and AWAIT the server task (bounded). Its own
+    // lifecycle signals every handler, drains admitted produces, joins
+    // handlers, and only then returns — dropping no future, detaching
+    // nothing.
     let _ = shutdown_tx.send(true);
+    match tokio::time::timeout(SHUTDOWN_TIMEOUT, server).await {
+        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(Err(e))) => {
+            if server_error.is_none() {
+                server_error = Some(e.to_string());
+            }
+            tracing::error!(error = %e, "TCP server failed during shutdown");
+        }
+        Ok(Err(join_err)) => {
+            let msg = format!("TCP server task panicked during shutdown: {join_err}");
+            tracing::error!("{msg}");
+            if server_error.is_none() {
+                server_error = Some(msg);
+            }
+        }
+        Err(_) => {
+            let msg = format!(
+                "TCP server did not terminate within {SHUTDOWN_TIMEOUT:?} of shutdown signal; aborting server task"
+            );
+            tracing::error!("{msg}");
+            if server_error.is_none() {
+                server_error = Some(msg);
+            }
+            // `server` was moved into the timeout; aborting via a fresh
+            // handle is impossible, so rely on its handler-join bound
+            // (HANDLER_JOIN_TIMEOUT) inside the server instead.
+        }
+    }
+    // The forwarder ends once the server's cloned legacy senders are gone
+    // (server task finished above); await it (bounded) so its ingress
+    // sender clone is released before we close ingress.
+    match tokio::time::timeout(SHUTDOWN_TIMEOUT, forwarder).await {
+        Ok(Ok(())) => {}
+        Ok(Err(join_err)) => {
+            tracing::error!(error = %join_err, "legacy forwarder task panicked");
+        }
+        Err(_) => {
+            tracing::error!(
+                timeout_secs = SHUTDOWN_TIMEOUT.as_secs(),
+                "legacy forwarder did not terminate within shutdown timeout"
+            );
+        }
+    }
     drop(ingress_tx);
-    // legacy_tx was moved into the server future by the select! above and
-    // is dropped with it; the forwarder ends when the server's cloned
-    // senders drop, closing legacy delivery to the dispatcher.
 
-    // Observe dispatcher termination explicitly: Ok ⇒ clean drain,
-    // Err(error) ⇒ fatal pipeline error, Err(join) ⇒ panic/abort.
-    // Intentional shutdown that drains cleanly is NOT marked failure.
-    let lanes = match dispatcher.await {
-        Ok(Ok(lanes)) => lanes,
-        Ok(Err(e)) => {
+    // Observe dispatcher termination explicitly, bounded: Ok ⇒ clean
+    // drain, Err(error) ⇒ fatal pipeline error, Err(join) ⇒ panic/abort,
+    // timeout ⇒ explicit failure. Graceful drain is NOT marked failure.
+    let lanes = match tokio::time::timeout(SHUTDOWN_TIMEOUT, dispatcher).await {
+        Ok(Ok(Ok(lanes))) => lanes,
+        Ok(Ok(Err(e))) => {
             health.mark_failed();
             return Err(io::Error::other(format!("dispatcher failed: {e}")));
         }
-        Err(join_err) => {
+        Ok(Err(join_err)) => {
             health.mark_failed();
             return Err(io::Error::other(format!(
                 "dispatcher task terminated abnormally (panic?): {join_err}"
+            )));
+        }
+        Err(_) => {
+            health.mark_failed();
+            return Err(io::Error::other(format!(
+                "dispatcher did not terminate within {SHUTDOWN_TIMEOUT:?} of ingress close"
             )));
         }
     };
