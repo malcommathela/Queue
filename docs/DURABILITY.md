@@ -15,12 +15,13 @@ meaning of producer acknowledgement in this broker.
   `DurableVisibility` implements the existing `VisibilityBoundary` trait and is the
   production source; it advances only after a journal sync (coordinator) or from the
   recovered journal (startup).
-- Delivery remains **at-least-once**. There is no producer identity or deduplication
-  in this protocol: a producer that retries after an ambiguous disconnect (it never
-  saw the ack) sends a new record with a new global sequence, producing a duplicate
-  record downstream. The extension point is a producer-id + producer-sequence field
-  checked by the dispatcher before sequence assignment; until that exists, exactly-once
-  is not claimed anywhere.
+- Delivery remains **at-least-once** for consumers: a consumer that processes a
+  record but disconnects before committing its offset will see it again. Protocol v2
+  (see below) adds producer identity + dedup for **producers**: a retry with the same
+  `(producer_id, producer_seq)` after an ambiguous disconnect is resolved against the
+  persisted dedup journal and acked as a duplicate with the original global sequence,
+  storing nothing new. That makes produce effectively-once per producer sequence;
+  exactly-once *delivery* to consumers is still not claimed.
 - Producer sequence IDs, per-lane log offsets, physical positions, and consumer group
   offsets remain distinct concepts (see `docs/STORAGE.md`).
 
@@ -42,9 +43,12 @@ For each record, in this exact order:
    journal in one `write_all` and the journal is `sync_all`ed.
 7. **Publish + ack**: only after the journal sync returns does the coordinator advance
    `DurableVisibility` and send `Ack { sequence }` to the producer channel
-   (`spawn_dispatcher_with_acks`). Producers using plain `spawn_dispatcher` get no acks
-   (the TCP ingress protocol remains fire-and-forget; wiring acks onto the wire is
-   left to a future protocol revision).
+   (`spawn_dispatcher_with_acks`). Producers using plain `spawn_dispatcher` get no acks.
+   On the TCP wire, protocol v2 (`spawn_dispatcher_v2`) replies to each produce with a
+   `ProduceAck` only after steps 2–6, plus (step 6.5) the dedup mapping
+   `(producer_id, producer_seq) -> global_sequence` is appended to
+   `producer-dedup.journal` and synced — before the ack leaves the broker. Legacy v1
+   frames on the same listener remain fire-and-forget.
 
 Why this ordering is safe: a journal entry is never written for data that is not
 already synced in its lane file (steps 2–3 precede 4–6), and visibility/acks never
@@ -115,6 +119,50 @@ log-name startup failure rather than silent acknowledgement loss, because the jo
 sync happens after the segment sync of every record it references. No guarantee is
 made against storage devices that lie about flush persistence, bit rot after sync
 (CRCs detect it and recovery fails hard), or file deletion.
+
+## Protocol v2: producer dedup over TCP
+
+Wire format and codecs live in `src/netproto.rs`. Every v2 frame is
+`opcode(1) | body_len(4 BE) | body`. Client→broker opcodes: `0x10` Produce
+(`producer_id u16 | producer_seq u64 | key_len u16 | value_len u32 | key | value`),
+`0x20` Fetch (`partition u32 | from_offset u64 | group_len u16 | max_records u32 | group`;
+`from_offset = u64::MAX` means "the group's committed offset"), `0x30` CommitOffset.
+Broker→client: `0x11` ProduceAck (`producer_id | producer_seq | global_sequence | status`:
+0 committed, 1 duplicate [original sequence], 2 out-of-order [gap; nothing stored],
+3 error), `0x21` FetchResponse, `0x31` CommitAck.
+
+Semantics:
+
+- **Dedup check at ingress** (single task, no race): a `(producer_id, producer_seq)`
+  already in the dedup journal replies `duplicate` with the original global sequence
+  and admits nothing. A sequence ahead of the expected next (`last+1`) replies
+  `out-of-order` and stores nothing. An accepted sequence reserves its cursor in
+  memory so pipelined sends from the same producer validate in order; the reservation
+  is not durable — after a crash only *recorded* (acked) mappings survive, and an
+  unacked retry correctly re-accepts.
+- **Dedup record before ack**: after the commit-journal sync, the coordinator appends
+  the mapping to `producer-dedup.journal` (27-byte CRC32 entries, torn final entry
+  truncated on recovery, mid-file corruption is a hard error) and syncs it, *then*
+  advances visibility and sends the ack. A crash between journal sync and dedup sync
+  leaves the record committed-but-unmapped: recovery truncates lane logs to the
+  journal watermark (so the record survives), and the producer's retry re-accepts and
+  stores a second copy — at-least-once produce across that narrow window, never a
+  lost acked record. (Both syncs completing before the ack is what makes the common
+  retry path duplicate-free.)
+- **Fetch** reads with a fresh `LogReader` per request, from an explicit offset or the
+  group's committed offset, capped at the durable visibility end for the partition —
+  consumers never see beyond the watermark, and records are returned in partition
+  offset order. `max_records` is bounded (≤1024).
+- **CommitOffset** validates against the durable end and monotonicity: committing
+  below the current committed offset or above the visible end is rejected with the
+  current offset; otherwise the offset file is persisted (tmp+rename+sync) and acked.
+- v1/v2 demultiplexing: the server peeks the first byte (buffered reader). v2 opcodes
+  are ≥ `0x10`; a v1 frame-length prefix starts with `0x00` for any frame < 16 MiB
+  (max frame is 1 MiB), so the two never collide.
+
+Covered by `tests/end_to_end.rs` (real TCP: concurrent producers, duplicate/gap
+rejection, committed-offset fetch, independent groups, restart persistence of records,
+sequences, dedup mappings, and group offsets).
 
 ## Fault-injection coverage
 

@@ -1,8 +1,8 @@
-use chronos_mq::commit::DurableVisibility;
-use chronos_mq::dispatcher::{spawn_dispatcher, DispatcherConfig, DEFAULT_INGRESS_CAPACITY};
-use chronos_mq::frame::FrameLimits;
+use chronos_mq::commit::{DurableVisibility, IngressMessage};
+use chronos_mq::dispatcher::{spawn_dispatcher_v2, DispatcherConfig, DEFAULT_INGRESS_CAPACITY};
+use chronos_mq::frame::{FrameLimits, RawMessage};
 use chronos_mq::metrics::Metrics;
-use chronos_mq::server::{run_server_with_config, ServerConfig};
+use chronos_mq::server::{run_server_with_config, ServerConfig, V2Broker};
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -35,22 +35,49 @@ async fn main() -> io::Result<()> {
         listener.local_addr()?,
         storage_root.display()
     );
-    let (ingress_tx, ingress_rx) = mpsc::channel(DEFAULT_INGRESS_CAPACITY);
+    let (ingress_tx, ingress_rx) = mpsc::channel::<IngressMessage>(DEFAULT_INGRESS_CAPACITY);
+    // Legacy v1 channel: a forwarder converts bare frames into the v2
+    // ingress pipeline (no producer identity, no reply channel).
+    let (legacy_tx, mut legacy_rx) = mpsc::channel::<RawMessage>(DEFAULT_INGRESS_CAPACITY);
+    let forwarder_tx = ingress_tx.clone();
+    tokio::spawn(async move {
+        while let Some(message) = legacy_rx.recv().await {
+            let converted = IngressMessage {
+                key: message.key,
+                value: message.value,
+                producer: None,
+                resp: None,
+            };
+            if forwarder_tx.send(converted).await.is_err() {
+                break;
+            }
+        }
+    });
+    let visibility = Arc::new(DurableVisibility::new());
     let config = DispatcherConfig {
-        storage_root,
+        storage_root: storage_root.clone(),
         metrics: Some(metrics.clone()),
         ..DispatcherConfig::default()
     };
-    let dispatcher = spawn_dispatcher(ingress_rx, config, Arc::new(DurableVisibility::new()))?;
+    let lane_count = config.lane_count;
+    let segment_config = config.segment_config;
+    let dispatcher = spawn_dispatcher_v2(ingress_rx, config, visibility.clone())?;
     let server_config = ServerConfig {
         limits: FrameLimits::default(),
         max_connections: env_usize("CHRONOS_MAX_CONNECTIONS").unwrap_or(128),
         idle_timeout: env_usize("CHRONOS_IDLE_TIMEOUT_SECS").map(|s| Duration::from_secs(s as u64)),
         metrics: Some(metrics.clone()),
+        v2: Some(V2Broker {
+            ingress_tx,
+            storage_root,
+            segment_config,
+            visibility,
+            lane_count,
+        }),
     };
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     tokio::select! {
-        result = run_server_with_config(listener, ingress_tx, server_config, shutdown_rx) => result?,
+        result = run_server_with_config(listener, legacy_tx, server_config, shutdown_rx) => result?,
         _ = tokio::signal::ctrl_c() => {
             let _ = shutdown_tx.send(true);
         }

@@ -2,6 +2,15 @@ use chronos_mq::reorder::{Completion, ReorderBuffer, ReorderError};
 use chronos_mq::storage::{LogOffset, PartitionId};
 use std::sync::{Arc, Mutex};
 
+fn ev(seq: u64, gen: u64, c: Completion) -> chronos_mq::reorder::CompletionEvent {
+    chronos_mq::reorder::CompletionEvent {
+        sequence: seq,
+        generation: gen,
+        completion: c,
+        producer: None,
+        resp: None,
+    }
+}
 fn completion(partition: u32, end: u64) -> Completion {
     Completion {
         partition: PartitionId(partition),
@@ -16,7 +25,11 @@ fn in_order_completion_retires_contiguously() {
         let admission = buffer.try_admit(seq).unwrap();
         assert_eq!(admission.generation, seq / 4);
         buffer
-            .complete(seq, admission.generation, completion(seq as u32, seq + 1))
+            .complete(ev(
+                seq,
+                admission.generation,
+                completion(seq as u32, seq + 1),
+            ))
             .unwrap();
         let retired = buffer.retire_next().unwrap();
         assert_eq!(retired.sequence, seq);
@@ -35,21 +48,21 @@ fn out_of_order_completion_retires_only_contiguous_prefix() {
         generations.push(buffer.try_admit(seq).unwrap().generation);
     }
     buffer
-        .complete(12, generations[2], completion(2, 3))
+        .complete(ev(12, generations[2], completion(2, 3)))
         .unwrap();
     buffer
-        .complete(13, generations[3], completion(3, 4))
+        .complete(ev(13, generations[3], completion(3, 4)))
         .unwrap();
     assert!(buffer.retire_next().is_none());
     buffer
-        .complete(11, generations[1], completion(1, 2))
+        .complete(ev(11, generations[1], completion(1, 2)))
         .unwrap();
     assert!(
         buffer.retire_next().is_none(),
         "gap at 10 must block retirement"
     );
     buffer
-        .complete(10, generations[0], completion(0, 1))
+        .complete(ev(10, generations[0], completion(0, 1)))
         .unwrap();
     let retired: Vec<u64> = std::iter::from_fn(|| buffer.retire_next())
         .map(|r| r.sequence)
@@ -62,15 +75,15 @@ fn out_of_order_completion_retires_only_contiguous_prefix() {
 fn duplicate_and_stale_completions_rejected() {
     let mut buffer = ReorderBuffer::new(4, 0).unwrap();
     let gen = buffer.try_admit(0).unwrap().generation;
-    buffer.complete(0, gen, completion(0, 1)).unwrap();
+    buffer.complete(ev(0, gen, completion(0, 1))).unwrap();
     assert!(matches!(
-        buffer.complete(0, gen, completion(0, 1)),
+        buffer.complete(ev(0, gen, completion(0, 1))),
         Err(ReorderError::DuplicateCompletion { .. })
     ));
     assert_eq!(buffer.retire_next().unwrap().sequence, 0);
     assert!(
         matches!(
-            buffer.complete(0, gen, completion(0, 1)),
+            buffer.complete(ev(0, gen, completion(0, 1))),
             Err(ReorderError::StaleCompletion { .. })
         ),
         "retired sequence is stale"
@@ -83,7 +96,7 @@ fn duplicate_and_stale_completions_rejected() {
     assert_eq!(gen4, 1, "slot for sequence 0 is reused with generation 1");
     assert!(
         matches!(
-            buffer.complete(4, 0, completion(0, 9)),
+            buffer.complete(ev(4, 0, completion(0, 9))),
             Err(ReorderError::GenerationMismatch {
                 found_generation: 0,
                 ..
@@ -91,7 +104,7 @@ fn duplicate_and_stale_completions_rejected() {
         ),
         "stale generation from previous slot occupant must be rejected"
     );
-    buffer.complete(4, gen4, completion(0, 9)).unwrap();
+    buffer.complete(ev(4, gen4, completion(0, 9))).unwrap();
 }
 
 #[test]
@@ -120,7 +133,7 @@ fn admission_gap_duplicate_and_window_boundaries() {
     ));
     assert_eq!(buffer.outstanding(), 3);
     let gen5 = 5 / 3;
-    buffer.complete(5, gen5, completion(0, 1)).unwrap();
+    buffer.complete(ev(5, gen5, completion(0, 1))).unwrap();
     assert_eq!(buffer.retire_next().unwrap().sequence, 5);
     buffer.try_admit(8).unwrap();
     assert_eq!(buffer.outstanding(), 3);
@@ -135,7 +148,7 @@ fn long_running_gap_blocks_and_window_recovers() {
     }
     for seq in (1..4).rev() {
         buffer
-            .complete(seq, gens[seq as usize], completion(0, seq + 1))
+            .complete(ev(seq, gens[seq as usize], completion(0, seq + 1)))
             .unwrap();
     }
     assert!(matches!(
@@ -143,7 +156,7 @@ fn long_running_gap_blocks_and_window_recovers() {
         Err(ReorderError::WindowFull { .. })
     ));
     assert!(buffer.retire_next().is_none());
-    buffer.complete(0, gens[0], completion(0, 1)).unwrap();
+    buffer.complete(ev(0, gens[0], completion(0, 1))).unwrap();
     let retired: Vec<u64> = std::iter::from_fn(|| buffer.retire_next())
         .map(|r| r.sequence)
         .collect();
@@ -162,8 +175,10 @@ fn sequence_exhaustion_at_u64_max() {
         buffer.try_admit(0),
         Err(ReorderError::SequenceExhausted)
     ));
-    buffer.complete(u64::MAX - 1, g1, completion(0, 1)).unwrap();
-    buffer.complete(u64::MAX, g2, completion(0, 2)).unwrap();
+    buffer
+        .complete(ev(u64::MAX - 1, g1, completion(0, 1)))
+        .unwrap();
+    buffer.complete(ev(u64::MAX, g2, completion(0, 2))).unwrap();
     assert_eq!(buffer.retire_next().unwrap().sequence, u64::MAX - 1);
     assert_eq!(buffer.retire_next().unwrap().sequence, u64::MAX);
     assert!(buffer.is_exhausted());
@@ -197,7 +212,7 @@ fn concurrent_completion_publication() {
                 shared
                     .lock()
                     .unwrap()
-                    .complete(seq, gens[seq as usize], completion(0, seq + 1))
+                    .complete(ev(seq, gens[seq as usize], completion(0, seq + 1)))
                     .unwrap();
             }
         }));
@@ -217,11 +232,11 @@ fn concurrent_completion_publication() {
 fn completion_for_never_admitted_sequence_is_stale() {
     let mut buffer = ReorderBuffer::new(4, 100).unwrap();
     assert!(matches!(
-        buffer.complete(100, 25, completion(0, 1)),
+        buffer.complete(ev(100, 25, completion(0, 1))),
         Err(ReorderError::StaleCompletion { .. })
     ));
     assert!(matches!(
-        buffer.complete(999, 0, completion(0, 1)),
+        buffer.complete(ev(999, 0, completion(0, 1))),
         Err(ReorderError::StaleCompletion { .. })
     ));
 }

@@ -18,7 +18,7 @@ The networking layer may use Tokio for connection management. The execution pipe
 
 Milestones 1–2 (Issues #1–#2) are implemented: a Tokio TCP ingress server with the protocol below feeding a single dispatcher that assigns global sequence IDs and routes by key hash to bounded lane queues. Each lane worker owns an append-only segmented log (versioned big-endian records with CRC32, size/age rotation, torn-tail recovery) and publishes appended offsets to a visibility watermark. Consumer groups read per partition behind that watermark with at-least-once delivery and independently persisted offsets. See [docs/STORAGE.md](docs/STORAGE.md) for formats and semantics, and [docs/ROADMAP.md](docs/ROADMAP.md) for later milestones.
 
-Run the broker with `cargo run -- 127.0.0.1:7878 data` (address and data directory optional; `CHRONOS_MAX_CONNECTIONS` and `CHRONOS_IDLE_TIMEOUT_SECS` bound connections). Records retire through a bounded reorder buffer and a durable commit journal: a record becomes visible only after its lane segment and the journal entry are synced in global sequence order (see [docs/DURABILITY.md](docs/DURABILITY.md)). Pipeline-level producer acks (`spawn_dispatcher_with_acks`) fire only after that durable commit; the TCP wire protocol itself is still fire-and-forget. Phase 4 hardening (connection limits/idle timeouts, metrics, structured tracing, deterministic fuzz/stress tests, end-to-end benchmarks) is in [docs/HARDENING.md](docs/HARDENING.md); try `cargo run --example producer` and `cargo run --example consumer`.
+Run the broker with `cargo run -- 127.0.0.1:7878 data` (address and data directory optional; `CHRONOS_MAX_CONNECTIONS` and `CHRONOS_IDLE_TIMEOUT_SECS` bound connections). Records retire through a bounded reorder buffer and a durable commit journal: a record becomes visible only after its lane segment and the journal entry are synced in global sequence order (see [docs/DURABILITY.md](docs/DURABILITY.md)). Protocol v2 over TCP adds durable producer acks with producer-identity dedup (a retry after an ambiguous disconnect resolves to the original global sequence) plus a consumer fetch/commit protocol; protocol v1 frames remain accepted fire-and-forget on the same listener. Phase 4 hardening (connection limits/idle timeouts, metrics, structured tracing, deterministic fuzz/stress tests, end-to-end benchmarks) is in [docs/HARDENING.md](docs/HARDENING.md); try `cargo run --example producer` and `cargo run --example consumer`.
 
 ## Protocol v1
 
@@ -37,6 +37,21 @@ All integers are unsigned big-endian.
 - A clean EOF exactly between frames ends a connection normally; EOF inside a header or body rejects the partial frame and closes the connection.
 - Decoded messages enter a bounded ingress channel (1024 by default); a full channel blocks connection handlers, applying backpressure instead of buffering without bound.
 - Sequence assignment happens only in the single dispatcher task. Its key hash is stable for a given lane count, so one key always reaches one lane in submission order.
+
+## Protocol v2 (durable acks, dedup, fetch)
+
+All integers are unsigned big-endian. Every frame: `opcode (1 byte) | body_len (4 bytes) | body`.
+
+| Opcode | Direction | Body |
+|---|---|---|
+| `0x10` Produce | client → broker | `producer_id u16, producer_seq u64, key_len u16, value_len u32, key, value` |
+| `0x11` ProduceAck | broker → client | `producer_id, producer_seq, global_sequence u64, status u8` (0 committed, 1 duplicate, 2 out-of-order, 3 error) |
+| `0x20` Fetch | client → broker | `partition u32, from_offset u64, group_len u16, max_records u32, group` (`from_offset = u64::MAX` = group committed offset) |
+| `0x21` FetchResponse | broker → client | `partition, next_offset u64, record_count u32`, then records (`sequence, offset, key_len, value_len, key, value`) |
+| `0x30` CommitOffset | client → broker | `partition, offset u64, group_len u16, group` |
+| `0x31` CommitAck | broker → client | `partition, committed u64, status u8` (0 ok, 1 rejected) |
+
+A `ProduceAck` is sent only after the record's lane segment, the commit journal entry, **and** the producer dedup mapping (`producer-dedup.journal`) are synced. Retries of an already-committed `(producer_id, producer_seq)` return the original global sequence and store nothing; sequence gaps are rejected. Fetch never returns records beyond the durable watermark. See [docs/DURABILITY.md](docs/DURABILITY.md#protocol-v2-producer-dedup-over-tcp) for the full semantics, and `tests/end_to_end.rs` for a runnable TCP-level walkthrough.
 
 ## Engineering principles
 

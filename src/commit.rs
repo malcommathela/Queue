@@ -64,6 +64,24 @@ pub struct Ack {
     pub sequence: u64,
 }
 
+/// Ingress unit for the v2-aware pipeline: a message plus (optionally) the
+/// producer identity used for dedup. `None` identity = legacy v1 message.
+#[derive(Debug)]
+pub struct IngressMessage {
+    pub key: Vec<u8>,
+    pub value: Vec<u8>,
+    pub producer: Option<(u16, u64)>, // (producer_id, producer_seq)
+    /// Reply channel for the durable ack (v2 produce only).
+    pub resp: Option<tokio::sync::oneshot::Sender<IngressAck>>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IngressAck {
+    pub global_sequence: u64,
+    /// 0 committed, 1 duplicate, 2 out-of-order, 3 error
+    pub status: u8,
+}
+
 #[derive(Debug, Default)]
 pub struct DurableVisibility {
     ends: Mutex<HashMap<PartitionId, LogOffset>>,
