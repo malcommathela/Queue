@@ -1,4 +1,130 @@
-# Benchmark: chronos-mq vs NATS JetStream
+# Benchmarks
+
+## 1. Production protocol-v2 benchmark (Issue #13)
+
+Measured 2026-12-30 on the development machine (Windows 11 Pro 10.0.26300,
+11th Gen Intel i7-1185G7, local SSD on C:, Rust 1.100.0, release bench
+profile). This section is the authoritative **production v2** measurement.
+
+### What is measured
+
+`benches/v2_production_bench.rs` drives the real production path over TCP:
+
+TCP ingress → v2 framing → producer identity/seq sequencing → dispatcher
+reorder → lane append + segment sync → completion → commit-journal sync →
+dedup persistence sync → durable `ProduceAck` observed by the client.
+
+Producers use **one connection each, one in-flight produce per connection**
+(request-response). So at concurrency 1/4/16 the throughput is
+latency-bound by design (≈ concurrency ÷ ack latency), and only c64 has
+enough in-flight produces to form large batches.) Each producer also
+sends one duplicate retry of its seq 0; the bench asserts it resolves as
+`ACK_DUPLICATE` with the same global sequence (`dup_ok=1` in every case)
+and that `stored == records` (2,000 in every case below).
+
+Axes: concurrency 1/4/16/64 (256 B, 64 keys, uniform) · payload
+256 B / 1 KiB / 4 KiB (c4) · key cardinality 1 / 64 / 4096 (c4, uniform,
+256 B) · distribution uniform / hot (80% key-0) / skewed (c4, 256 B).
+A separate 200-record warm-up broker run precedes each measured run;
+stage metrics are collected only from the measured run (warm-up uses a
+throwaway `Metrics`). Numbers below are medians over 11 Criterion
+iterations per case (13 for c64).
+
+| Case | rec/s | MB/s | p50 | p95 | p99 | dup_ok |
+|---|---:|---:|---:|---:|---:|---|
+| v2/c1/256B | 64 | 0.02 | 15.6 ms | 16.4 ms | 16.9 ms | 1 |
+| v2/c4/256B | 257 | 0.07 | 15.6 ms | 16.5 ms | 16.9 ms | 1 |
+| v2/c16/256B | 1,023 | 0.26 | 15.6 ms | 16.6 ms | 17.4 ms | 1 |
+| v2/c64/256B | 4,471 | 1.14 | 11.9 ms | 26.5 ms | 28.1 ms | 1 |
+| v2/c4/1KiB | 257 | 0.26 | 15.6 ms | 16.5 ms | 16.9 ms | 1 |
+| v2/c4/4KiB | 257 | 1.05 | 15.6 ms | 17.1 ms | 17.1 ms | 1 |
+| v2/c4/card1 | 257 | 0.07 | 15.6 ms | 16.4 ms | 16.9 ms | 1 |
+| v2/c4/card4096 | 257 | 0.07 | 15.6 ms | 16.5 ms | 17.0 ms | 1 |
+| v2/c4/hot | 257 | 0.07 | 15.6 ms | 16.5 ms | 17.0 ms | 1 |
+| v2/c4/skewed | 257 | 0.07 | 15.6 ms | 16.5 ms | 16.9 ms | 1 |
+
+Broker config in the bench: 4 lanes, lane channel capacity 256, reorder
+capacity 4096, completion capacity 512, commit `max_batch=64`,
+`max_wait=1ms`, segment max 1 MiB. Reproduce:
+
+```sh
+cargo bench --bench v2_production_bench
+# knobs: BENCH_RECORDS (default 2000), BENCH_WARMUP (default 200)
+```
+
+### Stage timing (means, µs — measured run only)
+
+Cheap per-batch accumulators in `Metrics` (one `Instant` per lane batch /
+journal batch / dedup batch / coordinator batch, only when metrics are
+attached; no per-record timing). `completion_wait` is defined here as the
+time the coordinator spends collecting a completion batch from the first
+event (bounded by `max_wait` and `max_batch`) — it is **batch-collection
+time, not queue wait**; treat it as "time to assemble a retire batch",
+which at low concurrency is dominated by waiting for the next completions
+(the 1 ms `max_wait` plus upstream sync latency), not by channel
+contention.
+
+| Case | lane append | lane sync | completion-collect | journal sync | dedup sync |
+|---|---:|---:|---:|---:|---:|
+| v2/c1/256B | 22 | 1,039 | 11,725 | 1,273 | 1,105 |
+| v2/c4/256B | 97 | 1,120 | 11,571 | 1,295 | 1,124 |
+| v2/c16/256B | 547 | 1,118 | 10,596 | 1,307 | 1,146 |
+| v2/c64/256B | 1,079 | 1,080 | 5,743 | 1,111 | 1,082 |
+| v2/c4/4KiB | 190 | 1,176 | 11,351 | 1,308 | 1,134 |
+
+(v2/c4/1KiB, card1, card4096, hot, skewed are within ~±10% of the c4/256B
+row on every stage — payload size, cardinality, and distribution do not
+move the durable path at this concurrency, because the cost is three
+~1.1–1.3 ms syncs per batch on this host, not CPU.)
+
+### Batch-size histograms (buckets ≤1, ≤2, ≤4, ≤8, ≤16, ≤32, ≤64)
+
+Representative measured run per case:
+
+| Case | lane batches | journal batches |
+|---|---|---|
+| v2/c1/256B | [2000, 0, 0, 0, 0, 0, 0] | [2000, 0, 0, 0, 0, 0, 0] |
+| v2/c4/256B | [1220, 219, 112, 0, 0, 0, 0] | [2, 0, 500, 0, 0, 0, 0] |
+| v2/c16/256B | [209, 12, 0, 0, 125, 0, 0] | [3, 0, 0, 0, 125, 0, 0] |
+| v2/c64/256B | [97, 20, 24, 13, 1, 0, 31] | [4, 2, 3, 0, 1, 0, 31] |
+
+At c1 there is never anything to batch (2000 singleton batches, 2000
+journal batches). At c64 most retirements coalesce into full 64-record
+journal batches (31 of 41 journal batches >32 records), which is where
+the throughput jump comes from: one lane sync + one journal sync + one
+dedup sync per 64 records instead of per record. CPU/memory and
+instrumentation-overhead figures were not measured in this pass; the
+stage timers are gated on `Metrics` being attached and sampled once per
+batch, so overhead in the un-instrumented path is one `Option` check per
+batch — verify with a before/after run if you need a number.
+
+### Reading these numbers honestly
+
+- The c1≈64 / c4≈257 / c16≈1,023 rec/s ladder is exactly
+  concurrency ÷ ~15.6 ms: with one in-flight produce per connection the
+  client cannot do better than the ack latency, whatever the broker does.
+  These are **latency-bound client shapes**, not broker ceilings.
+- p50 ack latency ≈ 15.6 ms at c1–c16 = lane sync (~1.0 ms) + journal
+  sync (~1.3 ms) + dedup sync (~1.1 ms) + completion-collection time
+  (~11.6 ms mean). The collection term dominates because the coordinator
+  waits for more completions up to `max_wait` before retiring, and at
+  low concurrency the next completion only arrives after the producer's
+  next round-trip. Removing it (adaptive batching) is Issue #14, not
+  done here — no numbers in this section claim otherwise.
+- Do not compare the c1–c16 rows against pipelined brokers: a broker
+  benchmarked with 100 in-flight publishes per connection is measuring a
+  different client shape. Section 2 below is the pipelined comparison,
+  and it is explicitly legacy-v1 for chronos-mq.
+
+## 2. Legacy v1 vs NATS JetStream (comparison only — NOT production v2)
+
+Everything in this section uses `cargo bench --bench end_to_end_bench`,
+which drives the **legacy v1 ack path** (`spawn_dispatcher_with_acks`:
+no producer identity, no dedup persistence). It is kept only as a
+clearly-labelled comparison baseline. **Never cite it as production-v2
+throughput.**
+
+# Benchmark: chronos-mq vs NATS JetStream (legacy v1)
 
 Measured 2026-12-30 on the development machine (Windows, local SSD, release
 builds, same host back-to-back). Both brokers are configured for the same
