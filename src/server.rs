@@ -47,6 +47,10 @@ pub struct V2Broker {
     pub segment_config: SegmentConfig,
     pub visibility: Arc<DurableVisibility>,
     pub lane_count: usize,
+    /// Pipeline health: when failed, produce admission is refused
+    /// (error ack, never a success ack) instead of queueing work whose
+    /// durability is uncertain. `None` = always admit (tests/legacy).
+    pub health: Option<Arc<crate::dispatcher::PipelineHealth>>,
 }
 
 pub async fn handle_connection<R>(
@@ -249,7 +253,15 @@ where
                     if let Some(m) = &metrics {
                         m.inc(&m.fetch_requests);
                     }
-                    match handle_v2_fetch(&broker, &frame.body).await {
+                    // Fetch is a pure read: race it against shutdown so a
+                    // slow disk read cannot block termination; shutdown
+                    // wins and the connection closes without a response.
+                    let fetch_result = tokio::select! {
+                        biased;
+                        _ = shutdown.changed() => return Ok(handled),
+                        result = handle_v2_fetch(&broker, &frame.body) => result,
+                    };
+                    match fetch_result {
                         Ok(bytes) => {
                             if writer.write_all(&bytes).await.is_err() {
                                 return Ok(handled);
@@ -263,6 +275,9 @@ where
                 }
                 OP_COMMIT_OFFSET => {
                     handled += 1;
+                    // Commit-offset persists the offset: like produce, it
+                    // must drain to its durable result rather than being
+                    // abandoned mid-write by a shutdown race.
                     match handle_v2_commit(&broker, &frame.body).await {
                         Ok(bytes) => {
                             if writer.write_all(&bytes).await.is_err() {
@@ -322,6 +337,27 @@ fn is_v2_opcode(byte: u8) -> bool {
     matches!(byte, OP_PRODUCE | OP_FETCH | OP_COMMIT_OFFSET)
 }
 
+/// One produce already admitted to the ingress channel. Resolved by the
+/// coordinator only after durable commit + dedup persistence; if the
+/// reply channel drops (pipeline died) it resolves as an error ack —
+/// never a fabricated success.
+async fn await_produce_reply(
+    broker: &V2Broker,
+    resp_rx: tokio::sync::oneshot::Receiver<crate::commit::IngressAck>,
+) -> Option<crate::commit::IngressAck> {
+    let mut resp_rx = resp_rx;
+    match &broker.health {
+        Some(health) => {
+            tokio::select! {
+                biased;
+                result = &mut resp_rx => result.ok(),
+                _ = health.failed() => resp_rx.try_recv().ok()
+            }
+        }
+        None => (&mut resp_rx).await.ok(),
+    }
+}
+
 async fn handle_v2_produce(
     broker: &V2Broker,
     body: &[u8],
@@ -343,6 +379,20 @@ async fn handle_v2_produce(
             });
         }
     };
+    // Admission gate (Issue #12): a failed pipeline must not accept new
+    // work — its durability is uncertain. Refuse with an error ack rather
+    // than queueing into a dead pipeline or (worse) acking success.
+    if let Some(health) = &broker.health {
+        if health.is_failed() {
+            tracing::warn!("produce refused: pipeline unhealthy");
+            return Some(ProduceAck {
+                producer_id,
+                producer_seq,
+                global_sequence: u64::MAX,
+                status: ACK_ERROR,
+            });
+        }
+    }
     let (resp_tx, resp_rx) = tokio::sync::oneshot::channel::<IngressAck>();
     let message = IngressMessage {
         key,
@@ -365,14 +415,19 @@ async fn handle_v2_produce(
             status: ACK_ERROR,
         });
     }
-    match resp_rx.await {
-        Ok(ack) => Some(ProduceAck {
+    // Already admitted: DRAIN, do not race shutdown against the reply.
+    // A graceful shutdown mid-produce must still resolve from the durable
+    // ack; if the pipeline dies instead, `await_produce_reply` races the
+    // health flag and resolves error (never a fabricated success).
+    let ack_result: Option<IngressAck> = await_produce_reply(broker, resp_rx).await;
+    match ack_result {
+        Some(ack) => Some(ProduceAck {
             producer_id,
             producer_seq,
             global_sequence: ack.global_sequence,
             status: ack.status,
         }),
-        Err(_) => Some(ProduceAck {
+        None => Some(ProduceAck {
             producer_id,
             producer_seq,
             global_sequence: u64::MAX,
@@ -489,32 +544,107 @@ pub async fn run_server(
     .await
 }
 
+/// How long [`run_server_with_config`] waits for connection handlers to
+/// finish after shutdown is signalled before aborting them. Handlers that
+/// cannot finish within the bound are aborted and reported — shutdown
+/// never hangs indefinitely, and the timeout is explicit, not silent.
+pub const HANDLER_JOIN_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Why the accept loop ended; kept distinct so graceful shutdown (`Ok`)
+/// is never conflated with a fatal listener failure (`Err`).
+enum AcceptOutcome {
+    Shutdown,
+    Fatal(io::Error),
+}
+
+/// Runs the TCP server with an explicit, cancellation-safe lifecycle
+/// (Issue #12 follow-up):
+///
+/// 1. The accept loop only ever exits by *stopping accepting first* —
+///    either because the caller's `shutdown` watch fired (graceful) or
+///    because `listener.accept()` failed fatally.
+/// 2. On **either** exit it signals the internal shutdown watch handed to
+///    every connection handler, so idle/blocked handlers unblock instead
+///    of being joined while still waiting for client activity (the old
+///    fatal-path deadlock).
+/// 3. It then joins every handler — panics are surfaced as errors, never
+///    silently dropped — with a [`HANDLER_JOIN_TIMEOUT`] bound; handlers
+///    that outlive the bound are aborted and the timeout reported.
+///
+/// Graceful shutdown returns `Ok(())`; a fatal accept error returns
+/// `Err` **after** handlers have been signalled and joined.
 pub async fn run_server_with_config(
     listener: TcpListener,
     ingress_tx: mpsc::Sender<RawMessage>,
     config: ServerConfig,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
+    run_server_with_listener(
+        Arc::new(listener),
+        ingress_tx,
+        config,
+        shutdown,
+        |l| async move { l.accept().await },
+    )
+    .await
+}
+
+/// Internal accept-loop driver. `accept_once` is the injection point tests
+/// use to simulate a fatal listener failure while a client is connected
+/// and idle; production passes the real `TcpListener::accept`.
+/// Test/supervision hook: same lifecycle as [`run_server_with_config`]
+/// but the accept operation is supplied by the caller, letting tests
+/// inject a fatal accept failure while an idle client is connected.
+pub async fn run_server_with_config_and_accept<F, Fut>(
+    listener: TcpListener,
+    ingress_tx: mpsc::Sender<RawMessage>,
+    config: ServerConfig,
+    shutdown: watch::Receiver<bool>,
+    accept_once: F,
+) -> io::Result<()>
+where
+    F: FnMut(Arc<TcpListener>) -> Fut,
+    Fut: std::future::Future<Output = io::Result<(TcpStream, std::net::SocketAddr)>>,
+{
+    run_server_with_listener(
+        Arc::new(listener),
+        ingress_tx,
+        config,
+        shutdown,
+        accept_once,
+    )
+    .await
+}
+
+async fn run_server_with_listener<F, Fut>(
+    listener: Arc<TcpListener>,
+    ingress_tx: mpsc::Sender<RawMessage>,
+    config: ServerConfig,
+    mut shutdown: watch::Receiver<bool>,
+    mut accept_once: F,
+) -> io::Result<()>
+where
+    F: FnMut(Arc<TcpListener>) -> Fut,
+    Fut: std::future::Future<Output = io::Result<(TcpStream, std::net::SocketAddr)>>,
+{
     let semaphore = Arc::new(Semaphore::new(config.max_connections.max(1)));
+    // Internal watch: the accept loop flips this on BOTH exit paths, so
+    // handlers always observe shutdown before being joined.
+    let (stop_tx, stop_rx) = watch::channel(false);
     let mut handlers: Vec<JoinHandle<()>> = Vec::new();
-    loop {
+    let outcome = loop {
         handlers.retain(|h| !h.is_finished());
         tokio::select! {
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
-                    break;
+                    break AcceptOutcome::Shutdown;
                 }
             }
-            accepted = listener.accept() => {
+            accepted = accept_once(listener.clone()) => {
                 let (stream, _) = match accepted {
                     Ok(pair) => pair,
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(e) => {
-                        for handler in handlers {
-                            let _ = handler.await;
-                        }
-                        return Err(e);
-                    }
+                    Err(e) => break AcceptOutcome::Fatal(e),
                 };
                 if let Some(metrics) = &config.metrics {
                     metrics.inc(&metrics.connections_accepted);
@@ -522,7 +652,7 @@ pub async fn run_server_with_config(
                 match semaphore.clone().try_acquire_owned() {
                     Ok(permit) => {
                         tracing::debug!(peer = %stream.peer_addr().map(|a| a.to_string()).unwrap_or_else(|_| "?".to_string()), "connection accepted");
-                        handlers.push(tokio::spawn(handle_tcp_connection(stream, ingress_tx.clone(), config.clone(), shutdown.clone(), permit)));
+                        handlers.push(tokio::spawn(handle_tcp_connection(stream, ingress_tx.clone(), config.clone(), stop_rx.clone(), permit)));
                     }
                     Err(_) => {
                         if let Some(metrics) = &config.metrics {
@@ -534,9 +664,38 @@ pub async fn run_server_with_config(
                 }
             }
         }
-    }
+    };
+    // Stop accepting first (we have left the loop), then signal every
+    // handler, then join them all — on the graceful AND fatal paths.
+    let _ = stop_tx.send(true);
+    let mut handler_error: Option<String> = None;
     for handler in handlers {
-        let _ = handler.await;
+        match tokio::time::timeout(HANDLER_JOIN_TIMEOUT, handler).await {
+            Ok(Ok(())) => {}
+            Ok(Err(join_err)) => {
+                tracing::error!(error = %join_err, "connection handler panicked during shutdown");
+                handler_error
+                    .get_or_insert_with(|| format!("connection handler panicked: {join_err}"));
+            }
+            Err(_) => {
+                tracing::error!(
+                    timeout_secs = HANDLER_JOIN_TIMEOUT.as_secs(),
+                    "connection handler did not finish within join timeout; aborting"
+                );
+                handler_error.get_or_insert_with(|| {
+                    format!(
+                        "connection handler exceeded {:?} shutdown join timeout and was aborted",
+                        HANDLER_JOIN_TIMEOUT
+                    )
+                });
+            }
+        }
     }
-    Ok(())
+    match outcome {
+        AcceptOutcome::Shutdown => match handler_error {
+            Some(msg) => Err(io::Error::other(msg)),
+            None => Ok(()),
+        },
+        AcceptOutcome::Fatal(e) => Err(e),
+    }
 }

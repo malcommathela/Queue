@@ -91,6 +91,7 @@ impl Broker {
                 segment_config,
                 visibility: visibility.clone(),
                 lane_count,
+                health: None,
             }),
             ..ServerConfig::default()
         };

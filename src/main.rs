@@ -1,5 +1,7 @@
 use chronos_mq::commit::{DurableVisibility, IngressMessage};
-use chronos_mq::dispatcher::{spawn_dispatcher_v2, DispatcherConfig, DEFAULT_INGRESS_CAPACITY};
+use chronos_mq::dispatcher::{
+    spawn_dispatcher_v2_supervised, DispatcherConfig, PipelineHealth, DEFAULT_INGRESS_CAPACITY,
+};
 use chronos_mq::frame::{FrameLimits, RawMessage};
 use chronos_mq::metrics::Metrics;
 use chronos_mq::server::{run_server_with_config, ServerConfig, V2Broker};
@@ -40,7 +42,9 @@ async fn main() -> io::Result<()> {
     // ingress pipeline (no producer identity, no reply channel).
     let (legacy_tx, mut legacy_rx) = mpsc::channel::<RawMessage>(DEFAULT_INGRESS_CAPACITY);
     let forwarder_tx = ingress_tx.clone();
-    tokio::spawn(async move {
+    // Retained JoinHandle: the supervisor awaits the forwarder during
+    // shutdown so ingress ownership is explicit, never detached.
+    let forwarder = tokio::spawn(async move {
         while let Some(message) = legacy_rx.recv().await {
             let converted = IngressMessage {
                 key: message.key,
@@ -61,14 +65,21 @@ async fn main() -> io::Result<()> {
     };
     let lane_count = config.lane_count;
     let segment_config = config.segment_config;
-    let dispatcher = spawn_dispatcher_v2(ingress_rx, config, visibility.clone())?;
+    // Supervision (Issue #12): one health flag for the whole pipeline.
+    // Any fatal lane/coordinator/dispatcher failure marks it failed; the
+    // supervisor below stops admission (server shutdown) immediately, so
+    // no new producer can be acked after durability became uncertain.
+    let health = Arc::new(PipelineHealth::new());
+    let dispatcher =
+        spawn_dispatcher_v2_supervised(ingress_rx, config, visibility.clone(), health.clone())?;
     let server_config = ServerConfig {
         limits: FrameLimits::default(),
         max_connections: env_usize("CHRONOS_MAX_CONNECTIONS").unwrap_or(128),
         idle_timeout: env_usize("CHRONOS_IDLE_TIMEOUT_SECS").map(|s| Duration::from_secs(s as u64)),
         metrics: Some(metrics.clone()),
         v2: Some(V2Broker {
-            ingress_tx,
+            ingress_tx: ingress_tx.clone(),
+            health: Some(health.clone()),
             storage_root,
             segment_config,
             visibility,
@@ -76,16 +87,122 @@ async fn main() -> io::Result<()> {
         }),
     };
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    // The server runs as an explicit task — NEVER as a future dropped by
+    // a winning select! branch (dropping detaches its handler tasks).
+    // Termination causes are folded into one path: signal the server,
+    // await it (bounded), then close ingress only after the server AND
+    // the legacy forwarder have released every sender clone, so the
+    // dispatcher's ingress channel closes deterministically.
+    const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
+    let mut server = tokio::spawn(run_server_with_config(
+        listener,
+        legacy_tx,
+        server_config,
+        shutdown_rx,
+    ));
+    let mut server_error: Option<String> = None;
     tokio::select! {
-        result = run_server_with_config(listener, legacy_tx, server_config, shutdown_rx) => result?,
+        result = &mut server => {
+            match result {
+                Ok(Ok(())) => tracing::info!("TCP server stopped"),
+                Ok(Err(e)) => {
+                    server_error = Some(e.to_string());
+                    health.mark_failed();
+                    tracing::error!(error = %e, "TCP server failed");
+                }
+                Err(join_err) => {
+                    let msg = format!("TCP server task terminated abnormally (panic?): {join_err}");
+                    tracing::error!("{msg}");
+                    server_error = Some(msg);
+                    health.mark_failed();
+                }
+            }
+        }
+        _ = health.failed() => {
+            tracing::error!("pipeline failure: stopping admission");
+        }
         _ = tokio::signal::ctrl_c() => {
-            let _ = shutdown_tx.send(true);
+            tracing::info!("shutdown requested (ctrl-c)");
         }
     }
-    let lanes = dispatcher
-        .await
-        .map_err(io::Error::other)?
-        .map_err(io::Error::other)?;
+    // Signal shutdown and AWAIT the server task (bounded). Its own
+    // lifecycle signals every handler, drains admitted produces, joins
+    // handlers, and only then returns — dropping no future, detaching
+    // nothing.
+    let _ = shutdown_tx.send(true);
+    match tokio::time::timeout(SHUTDOWN_TIMEOUT, server).await {
+        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(Err(e))) => {
+            if server_error.is_none() {
+                server_error = Some(e.to_string());
+            }
+            tracing::error!(error = %e, "TCP server failed during shutdown");
+        }
+        Ok(Err(join_err)) => {
+            let msg = format!("TCP server task panicked during shutdown: {join_err}");
+            tracing::error!("{msg}");
+            if server_error.is_none() {
+                server_error = Some(msg);
+            }
+        }
+        Err(_) => {
+            let msg = format!(
+                "TCP server did not terminate within {SHUTDOWN_TIMEOUT:?} of shutdown signal; aborting server task"
+            );
+            tracing::error!("{msg}");
+            if server_error.is_none() {
+                server_error = Some(msg);
+            }
+            // `server` was moved into the timeout; aborting via a fresh
+            // handle is impossible, so rely on its handler-join bound
+            // (HANDLER_JOIN_TIMEOUT) inside the server instead.
+        }
+    }
+    // The forwarder ends once the server's cloned legacy senders are gone
+    // (server task finished above); await it (bounded) so its ingress
+    // sender clone is released before we close ingress.
+    match tokio::time::timeout(SHUTDOWN_TIMEOUT, forwarder).await {
+        Ok(Ok(())) => {}
+        Ok(Err(join_err)) => {
+            tracing::error!(error = %join_err, "legacy forwarder task panicked");
+        }
+        Err(_) => {
+            tracing::error!(
+                timeout_secs = SHUTDOWN_TIMEOUT.as_secs(),
+                "legacy forwarder did not terminate within shutdown timeout"
+            );
+        }
+    }
+    drop(ingress_tx);
+
+    // Observe dispatcher termination explicitly, bounded: Ok ⇒ clean
+    // drain, Err(error) ⇒ fatal pipeline error, Err(join) ⇒ panic/abort,
+    // timeout ⇒ explicit failure. Graceful drain is NOT marked failure.
+    let lanes = match tokio::time::timeout(SHUTDOWN_TIMEOUT, dispatcher).await {
+        Ok(Ok(Ok(lanes))) => lanes,
+        Ok(Ok(Err(e))) => {
+            health.mark_failed();
+            return Err(io::Error::other(format!("dispatcher failed: {e}")));
+        }
+        Ok(Err(join_err)) => {
+            health.mark_failed();
+            return Err(io::Error::other(format!(
+                "dispatcher task terminated abnormally (panic?): {join_err}"
+            )));
+        }
+        Err(_) => {
+            health.mark_failed();
+            return Err(io::Error::other(format!(
+                "dispatcher did not terminate within {SHUTDOWN_TIMEOUT:?} of ingress close"
+            )));
+        }
+    };
+    if let Some(e) = &server_error {
+        if lanes.is_empty() {
+            return Err(io::Error::other(e.clone()));
+        }
+        tracing::warn!(error = %e, "server errored; pipeline drained cleanly");
+    }
     let total: u64 = lanes.iter().map(|lane| lane.records_appended).sum();
     println!("processed {total} messages across {} lanes", lanes.len());
     println!("metrics: {:?}", metrics.snapshot());

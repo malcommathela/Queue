@@ -17,6 +17,8 @@ pub struct Metrics {
     pub out_of_order_produces: AtomicU64,
     pub fetch_requests: AtomicU64,
     pub fetch_records_served: AtomicU64,
+    /// Fatal pipeline failures (lane/coordinator/storage); >0 ⇒ unhealthy.
+    pub pipeline_failures: AtomicU64,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -39,6 +41,7 @@ pub struct MetricsSnapshot {
     pub out_of_order_produces: u64,
     pub fetch_requests: u64,
     pub fetch_records_served: u64,
+    pub pipeline_failures: u64,
 }
 
 impl Metrics {
@@ -113,6 +116,11 @@ impl Metrics {
                 "Admitted but not yet retired",
                 s.lag_records,
             ),
+            (
+                "chronos_pipeline_failures_total",
+                "Fatal pipeline failures (unhealthy when > 0)",
+                s.pipeline_failures,
+            ),
         ] {
             out.push_str(&format!(
                 "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {val}\n"
@@ -142,6 +150,7 @@ impl Metrics {
             out_of_order_produces: self.out_of_order_produces.load(Ordering::Relaxed),
             fetch_requests: self.fetch_requests.load(Ordering::Relaxed),
             fetch_records_served: self.fetch_records_served.load(Ordering::Relaxed),
+            pipeline_failures: self.pipeline_failures.load(Ordering::Relaxed),
         }
     }
 }
