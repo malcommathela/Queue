@@ -122,12 +122,17 @@ durable watermark, reads via `GroupReader`, and commits through each record.
 
 ## Limitations (unchanged, deliberate)
 
-- The TCP wire protocol is fire-and-forget: no socket-level producer ack or
-  producer identity/dedup yet, so ambiguous retries can duplicate records
-  (at-least-once end to end). Pipeline-level acks (`spawn_dispatcher_with_acks`)
-  are durable but in-process only.
-- No TLS/authentication, no consumer fetch protocol over TCP yet — TCP is
-  ingress only; consumption is the in-process `GroupReader` API.
+- Protocol v2 (since this phase) adds socket-level producer acks with
+  producer identity/dedup and a TCP fetch/commit protocol — see
+  [docs/DURABILITY.md](DURABILITY.md#protocol-v2-producer-dedup-over-tcp).
+  Legacy v1 frames remain fire-and-forget with no dedup, so v1 producers keep
+  at-least-once retry semantics. Very narrow crash window: a record whose
+  commit-journal sync completed but whose dedup sync did not is committed and
+  durable, but a producer retry re-accepts it (one duplicate downstream) —
+  never the reverse (an acked record is always recoverable).
+- No TLS/authentication yet. Consumer fetch/commit over TCP works via
+  protocol v2 `Fetch`/`CommitOffset`; the in-process `GroupReader` API remains
+  the rich local interface (lag introspection etc.).
 - Metrics are in-process counters + Prometheus text rendering; there is no
   HTTP metrics endpoint in the binary.
 - Slow-disk behaviour is bounded-backpressure (admission stalls when the
