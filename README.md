@@ -16,9 +16,9 @@ The networking layer may use Tokio for connection management. The execution pipe
 
 ## Current status
 
-Milestone 1 (Issue #1) is implemented: a Tokio TCP ingress server with the protocol below feeding a single dispatcher that assigns global sequence IDs and routes by key hash to bounded lane queues. Lane workers currently collect records in memory; segmented storage, the reorder buffer, consumer groups, and acknowledgements are later milestones (see [docs/ROADMAP.md](docs/ROADMAP.md)).
+Milestones 1–2 (Issues #1–#2) are implemented: a Tokio TCP ingress server with the protocol below feeding a single dispatcher that assigns global sequence IDs and routes by key hash to bounded lane queues. Each lane worker owns an append-only segmented log (versioned big-endian records with CRC32, size/age rotation, torn-tail recovery) and publishes appended offsets to a visibility watermark. Consumer groups read per partition behind that watermark with at-least-once delivery and independently persisted offsets. See [docs/STORAGE.md](docs/STORAGE.md) for formats and semantics, and [docs/ROADMAP.md](docs/ROADMAP.md) for later milestones.
 
-Run the broker with `cargo run -- 127.0.0.1:7878` (address optional, defaults to `127.0.0.1:7878`). There is no acknowledgement protocol yet: a producer learns only that its bytes were written.
+Run the broker with `cargo run -- 127.0.0.1:7878 data` (address and data directory optional). Appends are written to the OS but not synced, and visibility currently means "present and CRC-valid in the local log", not durable or globally committed across lanes; that protocol is Milestone 4. There is no producer acknowledgement yet: a producer learns only that its bytes were written.
 
 ## Protocol v1
 
