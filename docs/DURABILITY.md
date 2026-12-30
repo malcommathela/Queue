@@ -1,0 +1,126 @@
+# Durable ordered commit (Milestone 4, Issue #5)
+
+The crash-consistent commit protocol spanning lane-local segment files, and the exact
+meaning of producer acknowledgement in this broker.
+
+## Contract
+
+> **Producer acknowledgement means the record is part of the globally ordered durable
+> commit**: its bytes are synced in its lane segment file, a commit-journal entry for
+> its global sequence has been appended and synced, and every lower global sequence is
+> likewise committed.
+
+- Enqueue, `write_all`, and userspace `flush` are never acknowledgements.
+- Consumers (`GroupReader`) expose only records at or below the durable watermark.
+  `DurableVisibility` implements the existing `VisibilityBoundary` trait and is the
+  production source; it advances only after a journal sync (coordinator) or from the
+  recovered journal (startup).
+- Delivery remains **at-least-once**. There is no producer identity or deduplication
+  in this protocol: a producer that retries after an ambiguous disconnect (it never
+  saw the ack) sends a new record with a new global sequence, producing a duplicate
+  record downstream. The extension point is a producer-id + producer-sequence field
+  checked by the dispatcher before sequence assignment; until that exists, exactly-once
+  is not claimed anywhere.
+- Producer sequence IDs, per-lane log offsets, physical positions, and consumer group
+  offsets remain distinct concepts (see `docs/STORAGE.md`).
+
+## Protocol ordering
+
+For each record, in this exact order:
+
+1. **Assign**: the single dispatcher assigns the global sequence and admits it to the
+   reorder buffer window (backpressure if full).
+2. **Append**: the owning lane worker appends the record to its segment (`write_all`).
+3. **Sync lane**: the lane worker `sync_all`s its active segment file.
+4. **Complete**: the lane publishes a completion (sequence, generation, partition,
+   visible end = lane offset + 1) to the retirement coordinator.
+5. **Retire**: the coordinator (single retirement authority) marks completions and
+   retires only the contiguous prefix from the next unretired sequence, across lanes.
+6. **Group commit**: retired entries are collected into one batch (up to
+   `CommitConfig::max_batch`, waiting up to `max_wait` for more completions; default
+   wait 0 drains only already-queued completions). The batch is appended to the commit
+   journal in one `write_all` and the journal is `sync_all`ed.
+7. **Publish + ack**: only after the journal sync returns does the coordinator advance
+   `DurableVisibility` and send `Ack { sequence }` to the producer channel
+   (`spawn_dispatcher_with_acks`). Producers using plain `spawn_dispatcher` get no acks
+   (the TCP ingress protocol remains fire-and-forget; wiring acks onto the wire is
+   left to a future protocol revision).
+
+Why this ordering is safe: a journal entry is never written for data that is not
+already synced in its lane file (steps 2–3 precede 4–6), and visibility/acks never
+precede the journal sync (step 7). A crash can therefore leave at most: synced lane
+records with no journal entry (uncommitted — discarded at recovery, never acked), or a
+torn journal tail (truncated at recovery). It cannot leave an acked record missing.
+
+## Commit journal
+
+One append-only file `<data-root>/commit.journal`, owned exclusively by the
+coordinator task. Fixed-size 37-byte big-endian entries:
+
+| Field | Width | Notes |
+|---|---:|---|
+| Length | 4 bytes | 33 |
+| Version | 1 byte | 1 |
+| CRC32 | 4 bytes | IEEE, over version + sequence + partition + offset + visible_end |
+| Sequence | 8 bytes | Global producer sequence |
+| Partition | 4 bytes | Lane/partition id |
+| Offset | 8 bytes | Record's log offset within the partition |
+| Visible end | 8 bytes | offset + 1 |
+
+Recovery validates CRC32 per entry and the invariants the writer maintains: sequences
+are contiguous from the first entry, `visible_end == offset + 1`, and each partition's
+offsets are contiguous from 0. A torn final entry (partial bytes, bad length, bad
+version, or CRC mismatch in the last entry) is truncated; any fault with a complete
+entry after it, a sequence gap, or an offset gap is hard corruption. The recovered
+durable watermark is the last contiguous entry's sequence, and per-partition visible
+ends come from the journal alone.
+
+## Recovery procedure (startup)
+
+1. Open the journal; recover the watermark and per-partition committed ends (above).
+2. Next global sequence = watermark + 1 (checked; `SequenceExhausted` at `u64::MAX`,
+   never a wrap). Records in lane logs beyond their partition's committed end were
+   never acked, so step 3 is safe.
+3. Open each lane log (segment recovery as in `docs/STORAGE.md`) and truncate it to
+   its journal-committed end (`SegmentedLog::truncate_to`), deleting later segments.
+   If the journal claims records beyond the lane log's end, startup fails hard —
+   that contradicts a synced commit.
+4. Seed `DurableVisibility` from the journal. Consumers see exactly the recovered
+   committed prefix per partition — never orphan records that crash left synced-but-
+   unjournaled in lane files.
+
+Data directories created before this milestone (lane records, no journal) recover as
+watermark = none: all lane records are truncated as uncommitted. They were never
+acknowledged under any protocol version, so no acked data is lost; producers must
+resend.
+
+## Group commit policy
+
+`CommitConfig { max_batch: 64, max_wait: 0 }` by default. The journal `sync_all` is
+the amortized cost: one sync commits every record retired in the batch. Lane segment
+syncs are per record today (each lane syncs before completing); batching lane syncs is
+a future optimization that must preserve step 3-before-4 ordering.
+
+## Filesystem assumptions
+
+The guarantee above holds under the usual local-filesystem contract: `write_all`
+places bytes where a subsequent `sync_all` on the same file makes them durable against
+process crash and OS crash/power loss, `set_len` truncation is atomic enough that the
+pre-truncation length or truncated length is observed (never a mix), and rename within
+one directory is atomic (consumer offset files). `sync_all` on Windows maps to
+`FlushFileBuffers`. Directory-entry durability for segment files created by rotation
+relies on the file sync of the containing segment plus journal-first recovery
+truncation; a lost directory entry after rotation would surface as a journal-beyond-
+log-name startup failure rather than silent acknowledgement loss, because the journal
+sync happens after the segment sync of every record it references. No guarantee is
+made against storage devices that lie about flush persistence, bit rot after sync
+(CRCs detect it and recovery fails hard), or file deletion.
+
+## Fault-injection coverage
+
+`tests/commit.rs` and `tests/dispatcher.rs` cover: journal round-trip recovery,
+non-contiguous batch rejection, torn partial entry, corrupt final entry (truncated)
+vs corrupt middle entry (hard error), sequence/offset gaps in the journal, acked
+records surviving restart with sequences continuing monotonically, synced-but-
+unjournaled lane records being discarded, journal-beyond-lane-data startup failure,
+and a torn journal tail excluding the last record (and its lane bytes) after restart.
