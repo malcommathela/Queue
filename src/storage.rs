@@ -50,7 +50,7 @@ impl LogOffset {
     pub const ZERO: Self = Self(0);
 
     pub fn inc(self) -> Self {
-        Self(self.0 + 1)
+        Self(self.0.saturating_add(1))
     }
 }
 
@@ -111,6 +111,7 @@ pub enum StorageError {
         attempted: LogOffset,
         delivered_through: LogOffset,
     },
+    SequenceExhausted,
 }
 
 impl fmt::Display for StorageError {
@@ -160,6 +161,7 @@ impl fmt::Display for StorageError {
             } => {
                 write!(f, "cannot commit offset {attempted} beyond delivered records through {delivered_through}")
             }
+            Self::SequenceExhausted => write!(f, "global producer sequence exhausted"),
         }
     }
 }
@@ -503,7 +505,7 @@ async fn scan_segment(
         match result {
             Ok(Some(record)) => {
                 scan.record_count += 1;
-                scan.valid_end += record.total_len;
+                scan.valid_end = scan.valid_end.saturating_add(record.total_len);
             }
             Ok(None) => break,
             Err(ReadFault::Io(e)) => return Err(e),
@@ -515,6 +517,27 @@ async fn scan_segment(
         }
     }
     Ok(scan)
+}
+
+pub async fn recover_next_sequence(
+    root: &Path,
+    lane_count: usize,
+    config: SegmentConfig,
+) -> Result<u64, StorageError> {
+    let mut max_sequence: Option<u64> = None;
+    for lane in 0..lane_count {
+        let partition = PartitionId(lane as u32);
+        let mut reader = LogReader::open(root, partition, config, LogOffset::ZERO).await?;
+        while let Some(record) = reader.next_record().await? {
+            max_sequence = Some(max_sequence.map_or(record.producer_sequence, |current| {
+                current.max(record.producer_sequence)
+            }));
+        }
+    }
+    match max_sequence {
+        None => Ok(0),
+        Some(max) => max.checked_add(1).ok_or(StorageError::SequenceExhausted),
+    }
 }
 
 fn fault_to_error(path: &Path, fault: &ScanFault) -> StorageError {
@@ -537,8 +560,8 @@ fn is_torn_tail(fault: &ScanFault, file_len: u64) -> bool {
         return true;
     }
     match fault.declared_total {
-        None => true,
-        Some(total) => fault.byte_offset + total >= file_len,
+        Some(total) => fault.byte_offset.saturating_add(total) >= file_len,
+        None => false,
     }
 }
 
@@ -757,8 +780,8 @@ impl SegmentedLog {
             let active = self.segments.last().unwrap();
             (active.size_bytes, active.record_count)
         };
-        let would_exceed =
-            active_count > 0 && active_size + encoded.len() as u64 > self.config.max_segment_size;
+        let would_exceed = active_count > 0
+            && active_size.saturating_add(encoded.len() as u64) > self.config.max_segment_size;
         if would_exceed || self.active_expired() {
             self.rotate().await?;
         }
@@ -769,7 +792,7 @@ impl SegmentedLog {
         let file = self.active.as_mut().unwrap();
         file.write_all(&encoded).await?;
         let active = self.segments.last_mut().unwrap();
-        active.size_bytes += encoded.len() as u64;
+        active.size_bytes = active.size_bytes.saturating_add(encoded.len() as u64);
         active.record_count += 1;
         self.last_sequence = Some(producer_sequence);
         let offset = self.end_offset;
@@ -863,7 +886,7 @@ impl LogReader {
             let file = reader.file.as_mut().unwrap();
             match read_raw_record(file, reader.max_record_size, &mut skip_seq).await {
                 Ok(Some(record)) => {
-                    reader.byte_pos += record.total_len;
+                    reader.byte_pos = reader.byte_pos.saturating_add(record.total_len);
                     reader.next_offset = reader.next_offset.inc();
                     if let Some(left) = &mut reader.records_left_in_segment {
                         *left = left.saturating_sub(1);
@@ -986,7 +1009,7 @@ impl LogReader {
             };
             match result {
                 Ok(Some(record)) => {
-                    self.byte_pos += record.total_len;
+                    self.byte_pos = self.byte_pos.saturating_add(record.total_len);
                     if let Some(left) = &mut self.records_left_in_segment {
                         *left = left.saturating_sub(1);
                     }

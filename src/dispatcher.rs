@@ -1,6 +1,8 @@
 use crate::consumer::InMemoryVisibility;
 use crate::frame::RawMessage;
-use crate::storage::{LogOffset, PartitionId, SegmentConfig, SegmentedLog, StorageError};
+use crate::storage::{
+    recover_next_sequence, LogOffset, PartitionId, SegmentConfig, SegmentedLog, StorageError,
+};
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -81,6 +83,7 @@ pub fn spawn_dispatcher(
         let lane_visibility = visibility.clone();
         lane_handles.push(tokio::spawn(async move {
             let mut log = SegmentedLog::open(&storage_root, partition, segment_config).await?;
+            lane_visibility.advance(partition, log.end_offset());
             let start_offset = log.end_offset();
             while let Some(record) = rx.recv().await {
                 let position = log
@@ -91,27 +94,43 @@ pub fn spawn_dispatcher(
             Ok(LaneOutcome {
                 partition,
                 end_offset: log.end_offset(),
-                records_appended: log.end_offset().0 - start_offset.0,
+                records_appended: log.end_offset().0.saturating_sub(start_offset.0),
             })
         }));
     }
+    let scan_root = config.storage_root.clone();
+    let scan_lane_count = config.lane_count;
+    let scan_config = config.segment_config;
     Ok(tokio::spawn(async move {
+        let mut first_error: Option<StorageError> = None;
         let mut sequence: u64 = 0;
-        while let Some(message) = ingress_rx.recv().await {
-            let lane = lane_for_key(&message.key, lane_txs.len());
-            let sequenced = SequencedMessage {
-                sequence,
-                key: message.key,
-                value: message.value,
-            };
-            sequence = sequence.wrapping_add(1);
-            if lane_txs[lane].send(sequenced).await.is_err() {
-                break;
+        match recover_next_sequence(&scan_root, scan_lane_count, scan_config).await {
+            Ok(next) => sequence = next,
+            Err(e) => first_error = Some(e),
+        }
+        if first_error.is_none() {
+            while let Some(message) = ingress_rx.recv().await {
+                let lane = lane_for_key(&message.key, lane_txs.len());
+                let current = sequence;
+                match sequence.checked_add(1) {
+                    Some(next) => sequence = next,
+                    None => {
+                        first_error = Some(StorageError::SequenceExhausted);
+                        break;
+                    }
+                }
+                let sequenced = SequencedMessage {
+                    sequence: current,
+                    key: message.key,
+                    value: message.value,
+                };
+                if lane_txs[lane].send(sequenced).await.is_err() {
+                    break;
+                }
             }
         }
         drop(lane_txs);
         let mut outcomes = Vec::with_capacity(lane_handles.len());
-        let mut first_error: Option<StorageError> = None;
         for handle in lane_handles {
             match handle.await {
                 Ok(Ok(outcome)) => outcomes.push(outcome),
