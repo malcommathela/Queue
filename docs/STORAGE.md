@@ -1,9 +1,8 @@
 # Segmented log storage and consumer groups (Milestone 2)
 
 Design decisions, on-disk formats, and the delivery contract introduced by Issue #2.
-This milestone stores records per lane and tracks consumer progress. It does **not**
-implement the cross-lane durable commit protocol: that is Milestone 4 (Issue #5), and
-nothing here should be read as a durability guarantee.
+This milestone stores records per lane and tracks consumer progress. The cross-lane
+durable commit protocol layered on top is documented in `docs/DURABILITY.md`.
 
 ## Three distinct positions
 
@@ -101,13 +100,12 @@ assigning new IDs; exhaustion is an error, never a wrap.
 
 ## Durability (what is and is not claimed)
 
-- `append` performs `write_all` to the OS. It does **not** `sync_all`/`fsync`. Data can
-  be lost by an OS crash or power failure even though it was CRC-valid when written.
+- `append` performs `write_all` to the OS. In the broker pipeline every append is
+  followed by `SegmentedLog::sync_active` (`sync_all`) before the record can complete,
+  and the coordinator syncs the commit journal before publishing visibility or acking.
+  See `docs/DURABILITY.md` for the full protocol and filesystem assumptions; `append`
+  on its own still claims nothing.
 - Rotation flushes userspace buffers (`flush`), which still is not a disk sync.
-- The in-memory visibility watermark described below therefore means "appended and
-  CRC-valid in the local log", **not** "durable" and not "globally committed in
-  sequence order across lanes". Issue #5 must replace the watermark source with a
-  crash-consistent commit protocol before any durable acknowledgement exists.
 - Offset commits `sync_all` the temporary offset file before renaming it into place
   (plus a directory sync on Unix). Because offsets can be synced while record writes
   are not, a power loss could leave a committed consumer offset beyond the recovered
@@ -122,11 +120,12 @@ to which records may be delivered. The trait is the seam for Issue #5 — a dura
 implementation can return the recovered global commit boundary mapped per partition
 without changing the consumer API.
 
-The only implementation in this milestone is `InMemoryVisibility`: lane workers advance
-it after each successful append, and it resets on restart (recovered records become
-visible again after validation, subject to the durability caveat above). It is
-monotonic per partition by construction; custom implementations must also be monotonic,
-because delivery checks the watermark once before fetching a record.
+`InMemoryVisibility` remains a simple test implementation. The production source is
+`DurableVisibility` (Milestone 4): seeded from the recovered commit journal at startup
+and advanced by the coordinator only after a journal sync, so records are visible
+exactly up to the durable watermark. Both are monotonic per partition by construction;
+custom implementations must also be monotonic, because delivery checks the watermark
+once before fetching a record.
 
 ## Consumer groups and delivery semantics
 
@@ -160,10 +159,7 @@ argument.
 
 ## Known limitations
 
-- No `fsync` of segment data, no group commit, no producer acknowledgements (Issue #5).
-- Lane workers publish visibility on append, so consumers can observe a lane-local
-  prefix whose global sequences are not yet contiguously committed across lanes
-  (Issue #5 / Milestone 4 territory, plus the reorder buffer in Issue #3).
+- Segment syncs are per record (group commit currently amortizes only the journal sync).
 - One committer per group+partition is assumed for offset files; the temp filename is
   not unique per writer.
 - No retention/deletion, no segment index file, no compression, no encryption.

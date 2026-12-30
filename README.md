@@ -18,7 +18,7 @@ The networking layer may use Tokio for connection management. The execution pipe
 
 Milestones 1–2 (Issues #1–#2) are implemented: a Tokio TCP ingress server with the protocol below feeding a single dispatcher that assigns global sequence IDs and routes by key hash to bounded lane queues. Each lane worker owns an append-only segmented log (versioned big-endian records with CRC32, size/age rotation, torn-tail recovery) and publishes appended offsets to a visibility watermark. Consumer groups read per partition behind that watermark with at-least-once delivery and independently persisted offsets. See [docs/STORAGE.md](docs/STORAGE.md) for formats and semantics, and [docs/ROADMAP.md](docs/ROADMAP.md) for later milestones.
 
-Run the broker with `cargo run -- 127.0.0.1:7878 data` (address and data directory optional). Appends are written to the OS but not synced, and visibility currently means "present and CRC-valid in the local log", not durable or globally committed across lanes; that protocol is Milestone 4. There is no producer acknowledgement yet: a producer learns only that its bytes were written.
+Run the broker with `cargo run -- 127.0.0.1:7878 data` (address and data directory optional). Records retire through a bounded reorder buffer and a durable commit journal: a record becomes visible only after its lane segment and the journal entry are synced in global sequence order (see [docs/DURABILITY.md](docs/DURABILITY.md)). Pipeline-level producer acks (`spawn_dispatcher_with_acks`) fire only after that durable commit; the TCP wire protocol itself is still fire-and-forget.
 
 ## Protocol v1
 
