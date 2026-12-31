@@ -136,8 +136,11 @@ batch — verify with a before/after run if you need a number.
 ### 1b. Issue #15 (unified commit+dedup journal) — before/after
 
 Measured 2026-12-31 on the same host right after merging the §1 baseline:
-500 records/case single-iteration (`BENCH_RECORDS=500 BENCH_WARMUP=0 cargo
-bench --bench v2_production_bench -- --sample-size 1`). The change moves the
+500 records/case (`BENCH_RECORDS=500 BENCH_WARMUP=0 cargo bench --bench
+v2_production_bench`). Sample count is hardcoded to 10 in the bench
+(`.sample_size(10)`, no `configure_from_args()`), so a `--sample-size 1`
+flag is a no-op and this run was **not** single-iteration — medians are over
+the bench's 10 samples. The change moves the
 dedup mapping into the commit-journal v2 entry, so one journal sync makes
 both durable and the old `producer-dedup.journal` sync leaves the ack path.
 Correctness first: **every case keeps `dup_ok=1` and `stored == records`**
@@ -157,8 +160,8 @@ the structural change itself:
 | v2/c64/256B | 800 µs | 649 µs | 587 µs | 0 |
 | v2/c4/4KiB | 931 µs | 873 µs | 839 µs | 0 |
 
-(`journal sync` before/after are single-iteration stage samples; the dedup
-sync going to exactly 0 samples is asserted by
+(`journal sync` before/after are stage samples from the bench's 10 samples;
+the dedup sync going to exactly 0 samples is asserted by
 `tests/unified_journal.rs::unified_path_has_no_dedup_sync_samples`.)
 
 After-run end-to-end (medians across the 11 iterations, 500 records each):
@@ -169,10 +172,12 @@ ack critical path (visible once the timer tick no longer dominates, e.g. on
 Linux or with adaptive batching from #14) plus a single atomic
 commit+dedup record; it is not a visible p50 change on this Windows host,
 and this section does not claim otherwise. Atomicity guarantee: a crash
-before the journal sync loses both the commit and the mapping (producer
-retry is safe — at-least-once, NOT exactly-once); a crash after the sync
-but before ACK leaves commit+mapping durable, so the retry resolves as
-Duplicate with the original global sequence.
+before the journal sync completes may leave either no entry (torn tail
+truncated; commit and mapping both lost, and the producer retry re-accepts
+and stores once) or a complete entry (recovery retains both, and the retry
+resolves as Duplicate) — at-least-once, **not exactly-once**. A crash after
+the sync but before ACK likewise leaves commit+mapping durable, so the
+retry resolves as Duplicate with the original global sequence.
 
 ## 2. Legacy v1 vs NATS JetStream (comparison only — NOT production v2)
 

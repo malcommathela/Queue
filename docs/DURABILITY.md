@@ -63,17 +63,42 @@ torn journal tail (truncated at recovery). It cannot leave an acked record missi
 ## Commit journal
 
 One append-only file `<data-root>/commit.journal`, owned exclusively by the
-coordinator task. Fixed-size 37-byte big-endian entries:
+coordinator task. Two fixed-size big-endian layouts coexist and are
+dispatched strictly by the length prefix **and** version byte (Issue #15) —
+read the length prefix first to know which layout you are parsing:
 
-| Field | Width | Notes |
-|---|---:|---|
-| Length | 4 bytes | 33 |
-| Version | 1 byte | 1 |
-| CRC32 | 4 bytes | IEEE, over version + sequence + partition + offset + visible_end |
-| Sequence | 8 bytes | Global producer sequence |
-| Partition | 4 bytes | Lane/partition id |
-| Offset | 8 bytes | Record's log offset within the partition |
-| Visible end | 8 bytes | offset + 1 |
+- **v1, 37 bytes** (no producer identity; legacy):
+
+  | Field | Width | Notes |
+  |---|---:|---|
+  | Length | 4 bytes | 33 |
+  | Version | 1 byte | 1 |
+  | CRC32 | 4 bytes | IEEE, over version + sequence + partition + offset + visible_end |
+  | Sequence | 8 bytes | Global producer sequence |
+  | Partition | 4 bytes | Lane/partition id |
+  | Offset | 8 bytes | Record's log offset within the partition |
+  | Visible end | 8 bytes | offset + 1 |
+
+- **v2, 48 bytes** (producer present; unified commit+dedup entry):
+
+  | Field | Width | Notes |
+  |---|---:|---|
+  | Length | 4 bytes | 44 |
+  | Version | 1 byte | 2 |
+  | CRC32 | 4 bytes | IEEE, over version + flags + producer_id + producer_seq + sequence + partition + offset + visible_end |
+  | Flags | 1 byte | only `0` or `FLAG_HAS_PRODUCER (0x01)` are valid; anything else is corruption |
+  | Producer id | 2 bytes | Wire producer id |
+  | Producer seq | 8 bytes | Producer sequence within that id |
+  | Sequence | 8 bytes | Global producer sequence |
+  | Partition | 4 bytes | Lane/partition id |
+  | Offset | 8 bytes | Record's log offset within the partition |
+  | Visible end | 8 bytes | offset + 1 |
+
+A v2 entry with `flags = 0` and no producer fields does not exist: the
+writer only emits v1 (flags-less, 37 bytes) when there is no producer, and
+v2 with `FLAG_HAS_PRODUCER` when there is. Recovery never reinterprets a v1
+entry as v2 (or vice versa); a version/length mismatch is corruption (or a
+truncated final tail).
 
 Recovery validates CRC32 per entry and the invariants the writer maintains: sequences
 are contiguous from the first entry, `visible_end == offset + 1`, and each partition's
@@ -142,8 +167,10 @@ Semantics:
   and admits nothing. A sequence ahead of the expected next (`last+1`) replies
   `out-of-order` and stores nothing. An accepted sequence reserves its cursor in
   memory so pipelined sends from the same producer validate in order; the reservation
-  is not durable — after a crash only *recorded* (acked) mappings survive, and an
-  unacked retry correctly re-accepts.
+  is not durable — after a crash only *recorded* (synced) mappings survive. An
+  unacked retry then has two possible outcomes (see the crash semantics below):
+  it re-accepts and stores once, or — if its complete journal entry happened to
+  survive the crash — it resolves as Duplicate and stores nothing.
 - **Dedup record before ack (unified journal, Issue #15)**: the mapping
   `(producer_id, producer_seq) -> global_sequence` is written INSIDE the commit-journal
   entry (v2 frame: flags + producer_id u16 + producer_seq u64, 48 bytes total; v1
@@ -151,16 +178,33 @@ Semantics:
   dispatches strictly by the length prefix and version byte). The single journal
   `sync_all` therefore makes commit and mapping durable together, before visibility
   advances and the ack leaves. Crash semantics:
-  - crash **before** the journal sync: neither commit nor mapping survives (torn tail
-    truncated at recovery); the producer's unacked retry re-accepts and stores once —
-    at-least-once, **not exactly-once**;
+  - crash **before** the journal sync **completes**: the entry was already written
+    (`write_all` precedes `sync_all`), so either outcome is possible. If no complete
+    entry survives (torn tail truncated at recovery), neither commit nor mapping is
+    recovered and the producer's unacked retry re-accepts and stores once. If a
+    complete entry *does* survive, recovery retains both its commit and its mapping,
+    and the retry resolves as Duplicate with the original global sequence, storing
+    nothing — at-least-once, **not exactly-once**;
   - crash **after** the sync but before ACK: commit + mapping are durable; recovery
     rebuilds the dedup maps from the journal and the retry resolves as Duplicate with
     the original global sequence, storing nothing. (Previously this window left the
     record committed-but-unmapped and the retry stored a second copy.)
   `producer-dedup.journal` is now read-only legacy fallback: pre-#15 mappings in it are
   still loaded at open, new writes never touch it, and a journal/legacy disagreement at
-  open is a fatal corruption (fail-stop, no ack). Recovery counts (`v1_entries`,
+  open is a fatal corruption (fail-stop, no ack).
+  - **Upgrade path (pre-#15 → #15):** stop producers, wait for all outstanding acks,
+    shut down cleanly, and back up the data directory before upgrading. One gap
+    cannot be closed by the upgrade itself: the old version could crash after
+    syncing the commit journal but before syncing `producer-dedup.journal`. That
+    leaves a v1 entry with no producer identity, so recovery cannot rebuild its
+    mapping — if the producer retries that sequence after the upgrade, a second
+    copy is stored. (The old version had the same gap; the unified journal closes
+    it for all writes made *after* the upgrade.) A retry left unresolved by an
+    earlier crash may therefore still be stored twice across the upgrade.
+  - **Rollback is unsupported after any v2 entry is written:** the pre-#15 reader
+    accepts only 37-byte v1 entries, so the old binary fails to open a journal
+    containing a 48-byte v2 entry. Rollback requires restoring the pre-upgrade
+    backup (which also discards everything written since the upgrade). Recovery counts (`v1_entries`,
   `v2_entries`, `dedup_mappings_rebuilt`) are logged at startup; journal append/sync
   and recovery are sampled per batch/open in `Metrics`
   (`journal_append_*` / `journal_sync_*` / `journal_recovery_*`), never per record.
