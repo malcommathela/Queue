@@ -30,6 +30,11 @@ pub const FLAG_HAS_PRODUCER: u8 = 0x01;
 pub struct CommitConfig {
     pub max_batch: usize,
     pub max_wait: Duration,
+    /// Opt-in bounded adaptation (Issue #14). `false` (the default, and what
+    /// struct-literal callers omitting the field get via `..Default::default()`
+    /// — note: exhaustive literals must now name it) preserves exact
+    /// pre-#14 collect-until-full-or-deadline semantics.
+    pub adaptive: bool,
 }
 
 impl Default for CommitConfig {
@@ -37,18 +42,22 @@ impl Default for CommitConfig {
         Self {
             max_batch: 64,
             max_wait: Duration::ZERO,
+            adaptive: false,
         }
     }
 }
 
 impl CommitConfig {
+    /// Adaptive behaviour is opt-in (Issue #14): default `false` preserves
+    /// the pre-#14 exact semantics for existing callers/tests.
+    pub fn policy(&self) -> crate::batching::BatchPolicy {
+        crate::batching::BatchPolicy::new(self.max_batch, self.max_wait, self.adaptive)
+    }
+
     pub fn validate(&self) -> Result<(), StorageError> {
-        if self.max_batch == 0 {
-            return Err(StorageError::InvalidConfig(
-                "group commit max_batch must be non-zero",
-            ));
-        }
-        Ok(())
+        // Bounds (batch 1..=1024, wait <= 10s) are in the &'static messages
+        // returned by BatchPolicy::validate.
+        self.policy().validate()
     }
 }
 

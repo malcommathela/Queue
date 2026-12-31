@@ -1,3 +1,4 @@
+pub mod batching;
 pub mod commit;
 pub mod consumer;
 pub mod dispatcher;

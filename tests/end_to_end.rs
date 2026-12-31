@@ -228,6 +228,7 @@ async fn e2e_produce_fetch_commit_and_restart() {
         commit: CommitConfig {
             max_batch: 4,
             max_wait: Duration::from_millis(1),
+            adaptive: false,
         },
         ..DispatcherConfig::default()
     };
@@ -315,6 +316,7 @@ async fn e2e_produce_fetch_commit_and_restart() {
         commit: CommitConfig {
             max_batch: 4,
             max_wait: Duration::from_millis(1),
+            adaptive: false,
         },
         ..DispatcherConfig::default()
     };
@@ -358,6 +360,7 @@ async fn e2e_concurrent_producers_and_tiny_window_backpressure() {
         commit: CommitConfig {
             max_batch: 2,
             max_wait: Duration::from_millis(1),
+            adaptive: false,
         },
         ..DispatcherConfig::default()
     };

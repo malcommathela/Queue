@@ -115,6 +115,128 @@ stage timers are gated on `Metrics` being attached and sampled once per
 batch, so overhead in the un-instrumented path is one `Option` check per
 batch — verify with a before/after run if you need a number.
 
+### 1a. Issue #14 adaptive batching (2026-12-31, same host)
+
+Design: one shared collector (`src/batching.rs`) for lane appends and
+global retirement — absolute deadline from the first record, hard bounds
+(batch ≤1024, wait ≤10s), no busy loops. Adaptation is opt-in and
+conservative: effective wait is `max_wait` only when the queue already has
+items or the previous batch coalesced (then half); otherwise zero (drain
+queued only). **Defaults add no ack latency**: `CommitConfig::default()`
+stays fixed 64/0 and `BatchPolicy::default()` (lane) is 64 records / **zero
+wait** (the pre-#14 `try_recv` drain) — a non-zero collection wait is
+opt-in because it trades ack latency for batch size. The bench gains
+`BENCH_ADAPTIVE` / `BENCH_{COMMIT,LANE}_{BATCH,WAIT_MS}` knobs; with
+`BENCH_ADAPTIVE=0` (or unset) and default lane wait 0ms it reproduces the
+Phase 2 baseline above exactly (lane 64/0ms `try_recv` drain, commit
+64/1ms fixed).
+
+Matched sweep (2,000 records, sample-size 10 — the bench hardcodes
+`.sample_size(10)`; medians over iterations;
+`server`/`dispatcher` shutdown bounded as in §1). Note this host's
+`tokio::time` sleep tick is ~15ms (visible in every collect mean ≥1ms
+wait), which dominates coalesced cases in BOTH arms. **Correction
+(CodeRabbit re-review):** the "fixed (baseline)" arm in the first §1a
+table below used the then-default 1ms lane wait, which did not exist
+pre-PR (lanes drained with zero wait); its p50s are therefore inflated
+relative to §1 and must not be read as the pre-PR baseline. The fair
+comparison is the zero-wait-vs-adaptive sweep added in the same session
+(below, §1a.1), where both arms share commit 64/1ms and differ only in
+lane policy.
+
+| Case | Arm | rec/s | p50 | p95 | p99 | lane-collect | completion-collect |
+|---|---|---:|---:|---:|---:|---:|---:|
+| v2/c1/256B | fixed (baseline) | 32 | 31.1 ms | 32.3 ms | 33.0 ms | 13,166 µs | 14,420 µs |
+| v2/c1/256B | adaptive | 523 | 1.8 ms | 2.8 ms | 3.6 ms | 1 µs | 1 µs |
+| v2/c4/256B | fixed | 128 | 31.1 ms | 32.3 ms | 33.0 ms | 13,150 µs | 14,218 µs |
+| v2/c4/256B | adaptive | 129 | 31.0 ms | 32.2 ms | 33.2 ms | 12,744 µs | 13,699 µs |
+| v2/c16/256B | fixed | 509 | 31.0 ms | 32.4 ms | 39.3 ms | 12,844 µs | 13,473 µs |
+| v2/c16/256B | adaptive | 527 | 31.0 ms | 32.4 ms | 33.5 ms | 11,932 µs | 12,627 µs |
+| v2/c64/256B | fixed | 3,371 | 15.7 ms | 31.4 ms | 32.9 ms | 5,256 µs | 5,006 µs |
+| v2/c64/256B | adaptive | 2,964 | 16.6 ms | 32.5 ms | 33.9 ms | 3,504 µs | 4,817 µs |
+
+Batch histograms (buckets ≤1, ≤2, ≤4, ≤8, ≤16, ≤32, ≤64), representative
+last iteration:
+
+| Case | Arm | lane | journal |
+|---|---|---|---|
+| v2/c1/256B | both | [2000, 0, 0, 0, 0, 0, 0] | [2000, 0, 0, 0, 0, 0, 0] |
+| v2/c4/256B | fixed | [0, 0, 500, 0, 0, 0, 0] | [0, 0, 500, 0, 0, 0, 0] |
+| v2/c4/256B | adaptive | [1008, 152, 176, 0, 0, 0, 0] | [67, 53, 466, 0, 0, 0, 0] |
+| v2/c64/256B | fixed | [18, 7, 24, 17, 42, 38, 9] | [0, 3, 4, 1, 5, 24, 29] |
+| v2/c64/256B | adaptive | [65, 14, 21, 43, 30, 32, 10] | [5, 3, 2, 6, 2, 31, 24] |
+
+Findings (honest):
+- **Sparse traffic (c1): the dead wait is gone.** Adaptive collect means
+  drop ~13ms → ~1µs at both stages; p50 31.1ms → 1.8ms, throughput
+  32 → 523 rec/s, p99 33.0ms → 3.6ms. This is the Phase 2 "collection
+  term" identified in §1, removed exactly where it was pure latency.
+- **Coalesced traffic (c4–c64): no regression, no gain claimed.** The
+  ~15ms host sleep granularity dominates both arms; adaptive collect
+  means are equal-or-better (c64 lane 5,256→3,504 µs), batch shapes
+  broadly preserved (c64 journal still mostly >32/64-record batches),
+  tail percentiles unchanged within noise. Adaptive c64 throughput is
+  within session noise of fixed (host background load varies ±3× per
+  §2 caveats); we do not claim a throughput win here.
+- Lane/journal batch sizes and collection waits are now separately
+  metered (`lane_collect_*`, existing `completion_channel_wait_*` now
+  records pure collect time, excluding journal/dedup syncs), one sample
+  per batch only when metrics are attached.
+
+Reproduce (sample size is hardcoded to 10 in the bench; the flag below is
+accepted by Criterion but overridden — do not rely on it):
+```sh
+# baseline (Phase 2 config: commit 64/1ms fixed, lane 64/0ms)
+BENCH_RECORDS=2000 BENCH_WARMUP=100 BENCH_ADAPTIVE=0 BENCH_LANE_WAIT_MS=0 \
+  cargo bench --bench v2_production_bench
+# adaptive
+BENCH_RECORDS=2000 BENCH_WARMUP=100 BENCH_ADAPTIVE=1 BENCH_LANE_WAIT_MS=1 \
+  cargo bench --bench v2_production_bench
+```
+
+### 1a.1 Fair same-session sweep: zero-wait lane vs adaptive lane (#14 re-review)
+
+Measured 2026-12-31, back-to-back in one session, 1,000 records/case,
+single iteration (`BENCH_RECORDS=1000 BENCH_WARMUP=0 cargo bench --bench
+v2_production_bench -- --sample-size 1`). Both arms share commit 64/1ms
+fixed; they differ ONLY in lane policy: **zero-wait** (`BENCH_ADAPTIVE=0
+BENCH_LANE_WAIT_MS=0`, the pre-#14 `try_recv` drain) vs **adaptive-1ms**
+(`BENCH_ADAPTIVE=1 BENCH_LANE_WAIT_MS=1`). `dup_ok=1`, `stored == records`
+in every case of both arms.
+
+| Case | Arm | rec/s | p50 | p95 | p99 | lane-collect |
+|---|---|---:|---:|---:|---:|---:|
+| v2/c1/256B | zero-wait | 64 | 15.6 ms | 16.4 ms | 16.8 ms | 3 µs |
+| v2/c1/256B | adaptive-1ms | 361 | 2.7 ms | 6.7 ms | 8.5 ms | 2 µs |
+| v2/c4/256B | zero-wait | 273 | 15.5 ms | 16.7 ms | 20.6 ms | 3 µs |
+| v2/c4/256B | adaptive-1ms | 135 | 31.1 ms | 32.0 ms | 32.6 ms | 10,711 µs |
+| v2/c16/256B | zero-wait | 1,098 | 15.4 ms | 17.0 ms | 22.9 ms | 2 µs |
+| v2/c16/256B | adaptive-1ms | 580 | 30.7 ms | 33.2 ms | 37.4 ms | 7,360 µs |
+| v2/c64/256B | zero-wait | 5,349 | 11.3 ms | 16.7 ms | 20.8 ms | 5 µs |
+| v2/c64/256B | adaptive-1ms | 2,677 | 19.0 ms | 33.6 ms | 34.7 ms | 4,186 µs |
+
+Read honestly:
+
+- **At c4/c16/c64 the adaptive lane wait is a clear regression on this
+  host**: the configured 1ms wait rounds up to the ~15ms Windows timer
+  tick inside `collect_batch`, doubling p50 and halving throughput,
+  while buying nothing (journal batches stay ~4-wide at c4 in both arms
+  because the *commit* collector, not the lane, forms them). Any claim
+  that waiting "costs no tail latency" is **withdrawn** — with a queued
+  backlog the wait still applies after the backlog drains, and here it
+  costs ~15ms per affected batch.
+- At c1 the adaptive arm wins big (p50 15.6→2.7ms) — but that win comes
+  from the adaptive *commit* collector returning zero wait on sparse
+  traffic, which is also active in the zero-wait lane arm... no: in this
+  sweep BENCH_ADAPTIVE drives both knobs, so the c1 difference is the
+  adaptive commit wait. The lane arm is irrelevant at c1 (singleton
+  lanes either way).
+- **Policy decision:** `BatchPolicy::default()` (lane) is now 64 records /
+  **zero wait**. The adaptive mechanism remains available opt-in via
+  explicit config, and the biased-select deadline fix + ACK-ordering
+  tests apply regardless. Do not raise the lane wait for batch-size
+  cosmetics; on this host it is pure ack latency.
+
 ### Reading these numbers honestly
 
 - The c1≈64 / c4≈257 / c16≈1,023 rec/s ladder is exactly

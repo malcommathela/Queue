@@ -28,6 +28,10 @@ pub struct Metrics {
     // --- Phase 2 (#13) pipeline-stage timing. All are accumulated
     // (total ns + sample count) only when metrics are attached to the
     // dispatcher; means are total/count. See `stage_means_us()`.
+    /// Lane batch *collection* wait (pure deadline wait, #14) — kept
+    /// separate from `lane_append_ns` (append calls) and `lane_sync_ns`.
+    pub lane_collect_ns: AtomicU64,
+    pub lane_collect_samples: AtomicU64,
     pub lane_append_ns: AtomicU64,
     pub lane_append_samples: AtomicU64,
     pub lane_sync_ns: AtomicU64,
@@ -92,6 +96,8 @@ impl Default for Metrics {
             fetch_requests: AtomicU64::new(0),
             fetch_records_served: AtomicU64::new(0),
             pipeline_failures: AtomicU64::new(0),
+            lane_collect_ns: AtomicU64::new(0),
+            lane_collect_samples: AtomicU64::new(0),
             lane_append_ns: AtomicU64::new(0),
             lane_append_samples: AtomicU64::new(0),
             lane_sync_ns: AtomicU64::new(0),
@@ -154,8 +160,19 @@ impl Metrics {
         observe_batch_size(&self.journal_batch_size_hist, size);
     }
 
+    /// Mean lane collection wait in microseconds (pure deadline wait; zero
+    /// samples ⇒ 0.0). Distinct from append/sync stage means.
+    pub fn lane_collect_mean_us(&self) -> f64 {
+        let n = self.lane_collect_samples.load(Ordering::Relaxed);
+        if n == 0 {
+            0.0
+        } else {
+            self.lane_collect_ns.load(Ordering::Relaxed) as f64 / n as f64 / 1000.0
+        }
+    }
+
     /// Mean stage latencies in microseconds: (lane append, lane sync,
-    /// completion-channel wait per batch, journal sync, dedup sync).
+    /// completion-channel (journal) collection wait per batch, journal sync, dedup sync).
     pub fn stage_means_us(&self) -> (f64, f64, f64, f64, f64) {
         fn mean(total: &AtomicU64, samples: &AtomicU64) -> f64 {
             let n = samples.load(Ordering::Relaxed);

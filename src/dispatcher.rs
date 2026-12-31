@@ -12,19 +12,13 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::mpsc;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
-use tokio::time::Instant;
 
-/// Lane append batching: a lane worker appends up to this many queued
-/// records, then performs ONE segment `sync_all` covering the whole batch,
-/// and only then publishes the completions. Per-record syncing made every
-/// record pay a full flush (~1ms+ on Windows); batching preserves the exact
-/// durability ordering (append → sync → complete → journal → ack) while
-/// amortizing the flush. The bound keeps a single tail record from waiting
-/// behind an unbounded drain.
-const LANE_APPEND_BATCH: usize = 64;
-
-/// Runs one lane worker: appends records to `log`, syncing the active
-/// segment once per batch before publishing that batch's completions.
+/// Runs one lane worker: collects records per the validated
+/// `lane_batch` policy (absolute deadline from the first record, hard size
+/// bound â€” see `crate::batching`), appends them, syncs the active segment
+/// ONCE, and only then publishes the batch's completions. The durability
+/// ordering (append â†’ sync â†’ complete â†’ journal â†’ ack) is unchanged.
+/// Collection time is metered separately from append and sync time.
 async fn run_lane(
     mut log: SegmentedLog,
     partition: PartitionId,
@@ -32,31 +26,31 @@ async fn run_lane(
     mut rx: mpsc::Receiver<SequencedMessage>,
     completion_tx: mpsc::Sender<CompletionEvent>,
     metrics: Option<Arc<crate::metrics::Metrics>>,
+    lane_policy: crate::batching::BatchPolicy,
 ) -> Result<LaneOutcome, StorageError> {
+    let mut last_batch_size: usize = 0;
     while let Some(first) = rx.recv().await {
-        let mut batch: Vec<(SequencedMessage, LogOffset)> = Vec::with_capacity(LANE_APPEND_BATCH);
-        // Stage timing (Phase 2, #13): only when metrics attached; one
-        // Instant per lane batch, not per record.
+        let (records, _closed, collect_elapsed) =
+            crate::batching::collect_batch(first, &mut rx, &lane_policy, last_batch_size).await;
+        last_batch_size = records.len();
+        // Stage timing: one Instant per batch, only when metrics attached.
+        if let Some(m) = &metrics {
+            m.stage_observe(&m.lane_collect_ns, &m.lane_collect_samples, collect_elapsed);
+        }
         let append_t0 = metrics.as_ref().map(|_| tokio::time::Instant::now());
-        let position = log.append(first.sequence, &first.key, &first.value).await?;
-        batch.push((first, position.offset));
-        while batch.len() < LANE_APPEND_BATCH {
-            match rx.try_recv() {
-                Ok(record) => {
-                    let position = log
-                        .append(record.sequence, &record.key, &record.value)
-                        .await?;
-                    batch.push((record, position.offset));
-                }
-                Err(_) => break,
-            }
+        let mut batch: Vec<(SequencedMessage, LogOffset)> = Vec::with_capacity(records.len());
+        for record in records {
+            let position = log
+                .append(record.sequence, &record.key, &record.value)
+                .await?;
+            batch.push((record, position.offset));
         }
         if let (Some(m), Some(t0)) = (&metrics, append_t0) {
             m.stage_observe(&m.lane_append_ns, &m.lane_append_samples, t0.elapsed());
             m.observe_lane_batch(batch.len());
         }
         // One sync covers every append above; completions are published only
-        // after it returns, preserving append → sync → complete ordering.
+        // after it returns, preserving append â†’ sync â†’ complete ordering.
         let sync_t0 = metrics.as_ref().map(|_| tokio::time::Instant::now());
         log.sync_active().await?;
         if let (Some(m), Some(t0)) = (&metrics, sync_t0) {
@@ -141,6 +135,10 @@ pub struct DispatcherConfig {
     pub reorder_capacity: usize,
     pub completion_capacity: usize,
     pub commit: CommitConfig,
+    /// Lane append batching policy (#14). Defaults to
+    /// `BatchPolicy::default()` (64 records / zero wait — a non-zero
+    /// collection wait is opt-in; see `docs/BENCHMARK.md` §1a.1).
+    pub lane_batch: crate::batching::BatchPolicy,
     pub metrics: Option<Arc<crate::metrics::Metrics>>,
 }
 
@@ -154,6 +152,7 @@ impl Default for DispatcherConfig {
             reorder_capacity: 1024,
             completion_capacity: 256,
             commit: CommitConfig::default(),
+            lane_batch: crate::batching::BatchPolicy::default(),
             metrics: None,
         }
     }
@@ -172,6 +171,7 @@ impl DispatcherConfig {
             ));
         }
         self.commit.validate()?;
+        self.lane_batch.validate()?;
         self.segment_config.validate()
     }
 }
@@ -213,7 +213,7 @@ impl PipelineHealth {
     /// Resolves once failure has been marked. Registration happens
     /// **before** the flag check: `enable()` registers this waiter with
     /// the `Notify` first, then the flag is loaded. Either the flag is
-    /// already set (return now), or it is set later — at which point
+    /// already set (return now), or it is set later â€” at which point
     /// `notify_waiters` necessarily wakes this already-registered waiter.
     /// Checking the flag before registering would race: a `mark_failed`
     /// landing between the check and the first poll would be lost
@@ -235,7 +235,7 @@ impl PipelineHealth {
 ///
 /// Semantics (Issue #12):
 /// - `first` starts the batch; a single **absolute deadline** is taken from
-///   its arrival — later completions never extend it.
+///   its arrival â€” later completions never extend it.
 /// - `max_batch` is a hard upper bound; collection stops at it.
 /// - `max_wait == 0` means: drain only what is already queued (`try_recv`).
 /// - Channel closure ends collection immediately; the caller drains and
@@ -248,52 +248,36 @@ pub(crate) async fn collect_commit_batch(
     first: Option<CompletionEvent>,
     rx: &mut mpsc::Receiver<CompletionEvent>,
 ) -> (Vec<CompletionEvent>, bool) {
-    let mut events = Vec::new();
+    collect_commit_batch_adaptive(config, first, rx, 0).await.0
+}
+
+/// Same collector with adaptation state and collection-time reporting:
+/// returns `((events, closed), collect_elapsed)`. Delegates to the shared
+/// `crate::batching::collect_batch`, so lane and journal collection have
+/// exactly one deadline implementation (Issue #14).
+pub(crate) async fn collect_commit_batch_adaptive(
+    config: &CommitConfig,
+    first: Option<CompletionEvent>,
+    rx: &mut mpsc::Receiver<CompletionEvent>,
+    last_batch_size: usize,
+) -> ((Vec<CompletionEvent>, bool), std::time::Duration) {
     let first = match first {
         Some(event) => event,
         None => match rx.recv().await {
             Some(event) => event,
-            None => return (events, true),
+            None => return ((Vec::new(), true), std::time::Duration::ZERO),
         },
     };
-    events.push(first);
-    if events.len() >= config.max_batch {
-        return (events, false);
-    }
-    if config.max_wait.is_zero() {
-        loop {
-            if events.len() >= config.max_batch {
-                return (events, false);
-            }
-            match rx.try_recv() {
-                Ok(event) => events.push(event),
-                Err(mpsc::error::TryRecvError::Empty) => return (events, false),
-                Err(mpsc::error::TryRecvError::Disconnected) => return (events, true),
-            }
-        }
-    }
-    // One absolute deadline from the first completion. `sleep_until` +
-    // `recv` is cancelled at the deadline regardless of intermediate
-    // arrivals — the old code restarted `timeout(max_wait, recv)` per event.
-    let deadline = Instant::now() + config.max_wait;
-    loop {
-        if events.len() >= config.max_batch {
-            return (events, false);
-        }
-        tokio::select! {
-            _ = tokio::time::sleep_until(deadline) => return (events, false),
-            next = rx.recv() => match next {
-                Some(event) => events.push(event),
-                None => return (events, true),
-            },
-        }
-    }
+    let policy = config.policy();
+    let (events, closed, elapsed) =
+        crate::batching::collect_batch(first, rx, &policy, last_batch_size).await;
+    ((events, closed), elapsed)
 }
 
 /// Wraps a whole pipeline future: on ANY error return (including early `?`
 /// exits during journal/lane startup, before the tail error handling), the
 /// shared health flag is marked failed and the metric counted. This is the
-/// supervision invariant of Issue #12 — no failure path can exit silently.
+/// supervision invariant of Issue #12 â€” no failure path can exit silently.
 async fn supervise(
     health: Arc<PipelineHealth>,
     metrics: Option<Arc<crate::metrics::Metrics>>,
@@ -457,6 +441,7 @@ pub fn spawn_dispatcher_v2_supervised(
                         rx,
                         lane_completion_tx,
                         config.metrics.clone(),
+                        config.lane_batch,
                     ));
                 lane_handles.push(lane_handle);
             }
@@ -469,18 +454,24 @@ pub fn spawn_dispatcher_v2_supervised(
             let commit_config = config.commit;
             let coordinator_handle = tokio::spawn(async move {
                 let mut retired_total: u64 = 0;
+                let mut last_journal_batch: usize = 0;
                 while let Some(first) = completion_rx.recv().await {
-                    // completion-channel wait sample (per batch, metrics-gated)
-                    let wait_t0 = coordinator_metrics
-                        .as_ref()
-                        .map(|_| tokio::time::Instant::now());
-                    let (events, _closed) =
-                        collect_commit_batch(&commit_config, Some(first), &mut completion_rx).await;
-                    if let (Some(m), Some(t0)) = (&coordinator_metrics, wait_t0) {
+                    // Collection time only (excludes journal/dedup syncs and
+                    // reorder work below) — #14 metric split. One sample per
+                    // batch, only when metrics attached.
+                    let ((events, _closed), collect_elapsed) = collect_commit_batch_adaptive(
+                        &commit_config,
+                        Some(first),
+                        &mut completion_rx,
+                        last_journal_batch,
+                    )
+                    .await;
+                    last_journal_batch = events.len();
+                    if let Some(m) = &coordinator_metrics {
                         m.stage_observe(
                             &m.completion_channel_wait_ns,
                             &m.completion_channel_wait_samples,
-                            t0.elapsed(),
+                            collect_elapsed,
                         );
                     }
                     for event in events {
@@ -756,6 +747,7 @@ fn spawn_pipeline(
                         rx,
                         lane_completion_tx,
                         config.metrics.clone(),
+                        config.lane_batch,
                     ));
                 lane_handles.push(lane_handle);
             }
@@ -767,17 +759,24 @@ fn spawn_pipeline(
             let commit_config = config.commit;
             let coordinator_handle = tokio::spawn(async move {
                 let mut retired_total: u64 = 0;
+                let mut last_journal_batch: usize = 0;
                 while let Some(first) = completion_rx.recv().await {
-                    let wait_t0 = coordinator_metrics
-                        .as_ref()
-                        .map(|_| tokio::time::Instant::now());
-                    let (events, _closed) =
-                        collect_commit_batch(&commit_config, Some(first), &mut completion_rx).await;
-                    if let (Some(m), Some(t0)) = (&coordinator_metrics, wait_t0) {
+                    // Collection time only (excludes journal/dedup syncs and
+                    // reorder work below) — #14 metric split. One sample per
+                    // batch, only when metrics attached.
+                    let ((events, _closed), collect_elapsed) = collect_commit_batch_adaptive(
+                        &commit_config,
+                        Some(first),
+                        &mut completion_rx,
+                        last_journal_batch,
+                    )
+                    .await;
+                    last_journal_batch = events.len();
+                    if let Some(m) = &coordinator_metrics {
                         m.stage_observe(
                             &m.completion_channel_wait_ns,
                             &m.completion_channel_wait_samples,
-                            t0.elapsed(),
+                            collect_elapsed,
                         );
                     }
                     for event in events {

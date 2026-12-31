@@ -345,6 +345,7 @@ async fn concurrent_clients_preserve_per_key_order_and_contiguous_sequences() {
             reorder_capacity: 64,
             completion_capacity: 64,
             commit: CommitConfig::default(),
+            lane_batch: chronos_mq::batching::BatchPolicy::default(),
             metrics: None,
         },
         FrameLimits::default(),

@@ -62,6 +62,7 @@ fn tiny_config(root: PathBuf) -> DispatcherConfig {
         commit: CommitConfig {
             max_batch: 4,
             max_wait: Duration::from_millis(1),
+            adaptive: false,
         },
         ..DispatcherConfig::default()
     }
