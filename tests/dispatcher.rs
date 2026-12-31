@@ -67,6 +67,7 @@ fn zero_lanes_rejected() {
             reorder_capacity: 4,
             completion_capacity: 4,
             commit: CommitConfig::default(),
+            lane_batch: chronos_mq::batching::BatchPolicy::default(),
             metrics: None,
         },
         Arc::new(DurableVisibility::new()),
@@ -83,6 +84,7 @@ fn zero_lanes_rejected() {
             reorder_capacity: 4,
             completion_capacity: 4,
             commit: CommitConfig::default(),
+            lane_batch: chronos_mq::batching::BatchPolicy::default(),
             metrics: None,
         },
         Arc::new(DurableVisibility::new()),
@@ -109,6 +111,7 @@ async fn sequences_are_contiguous_and_per_key_order_preserved_in_storage() {
             reorder_capacity: 4,
             completion_capacity: 4,
             commit: CommitConfig::default(),
+            lane_batch: chronos_mq::batching::BatchPolicy::default(),
             metrics: None,
         },
         visibility.clone(),
@@ -186,6 +189,7 @@ fn test_config(root: PathBuf) -> DispatcherConfig {
         reorder_capacity: 2,
         completion_capacity: 4,
         commit: CommitConfig::default(),
+        lane_batch: chronos_mq::batching::BatchPolicy::default(),
         metrics: None,
     }
 }

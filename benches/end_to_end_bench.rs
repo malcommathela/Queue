@@ -47,6 +47,7 @@ async fn run_once() -> (Duration, Vec<Duration>) {
         commit: CommitConfig {
             max_batch: 64,
             max_wait: Duration::from_millis(1),
+            adaptive: false,
         },
         ..DispatcherConfig::default()
     };

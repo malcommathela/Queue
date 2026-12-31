@@ -45,6 +45,7 @@ fn small_config(root: PathBuf) -> DispatcherConfig {
         reorder_capacity: 8,
         completion_capacity: 4,
         commit: CommitConfig::default(),
+        lane_batch: chronos_mq::batching::BatchPolicy::default(),
         metrics: None,
     }
 }

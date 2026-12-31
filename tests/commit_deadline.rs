@@ -61,6 +61,7 @@ async fn sparse_arrivals_stopped_by_absolute_deadline() {
     let config = CommitConfig {
         max_batch: 64,
         max_wait: Duration::from_millis(100),
+        adaptive: false,
     };
     let start = Instant::now();
     let (batch, closed) = collect_commit_batch_for_test(&config, None, &mut rx).await;
@@ -93,6 +94,7 @@ async fn continuous_arrivals_cut_at_max_batch() {
     let config = CommitConfig {
         max_batch: 5,
         max_wait: Duration::from_secs(10),
+        adaptive: false,
     };
     let start = Instant::now();
     let (batch, closed) = collect_commit_batch_for_test(&config, None, &mut rx).await;
@@ -117,6 +119,7 @@ async fn zero_max_wait_drains_queued_only() {
     let config = CommitConfig {
         max_batch: 64,
         max_wait: Duration::ZERO,
+        adaptive: false,
     };
     let start = Instant::now();
     let (batch, closed) = collect_commit_batch_for_test(&config, None, &mut rx).await;
@@ -135,11 +138,12 @@ async fn channel_close_ends_collection_with_collected_items() {
         let _ = tx.send(event(0)).await;
         tokio::time::sleep(Duration::from_millis(30)).await;
         let _ = tx.send(event(1)).await;
-        // drop tx → channel closes
+        // drop tx â†’ channel closes
     });
     let config = CommitConfig {
         max_batch: 64,
         max_wait: Duration::from_secs(10),
+        adaptive: false,
     };
     let start = Instant::now();
     let (batch, closed) = collect_commit_batch_for_test(&config, None, &mut rx).await;
@@ -161,6 +165,7 @@ async fn closed_empty_channel_returns_empty() {
     let config = CommitConfig {
         max_batch: 4,
         max_wait: Duration::from_secs(5),
+        adaptive: false,
     };
     let (batch, closed) = collect_commit_batch_for_test(&config, None, &mut rx).await;
     assert!(closed);
@@ -173,7 +178,7 @@ async fn closed_empty_channel_returns_empty() {
 #[tokio::test]
 async fn injected_storage_failure_marks_unhealthy_and_no_success_ack() {
     let root = temp_root("supervised-failure");
-    // storage_root is a regular file → journal/lane open fails fatally.
+    // storage_root is a regular file â†’ journal/lane open fails fatally.
     let blocker = root.join("blocker");
     std::fs::write(&blocker, b"x").unwrap();
 
@@ -188,6 +193,7 @@ async fn injected_storage_failure_marks_unhealthy_and_no_success_ack() {
         reorder_capacity: 4,
         completion_capacity: 4,
         commit: CommitConfig::default(),
+        lane_batch: chronos_mq::batching::BatchPolicy::default(),
         metrics: Some(metrics.clone()),
     };
     let handle = spawn_dispatcher_v2_supervised(
@@ -199,7 +205,7 @@ async fn injected_storage_failure_marks_unhealthy_and_no_success_ack() {
     .unwrap();
 
     // A producer request that can never be durably committed must resolve
-    // as an error ack (status 3) or a dropped reply — never status 0.
+    // as an error ack (status 3) or a dropped reply â€” never status 0.
     let (resp_tx, resp_rx) = tokio::sync::oneshot::channel::<IngressAck>();
     let sent = ingress_tx
         .send(IngressMessage {
@@ -212,7 +218,7 @@ async fn injected_storage_failure_marks_unhealthy_and_no_success_ack() {
     if sent.is_ok() {
         if let Ok(ack) = resp_rx.await {
             assert_ne!(ack.status, 0, "no success ack after fatal failure");
-        } // dropped reply is also acceptable (unclear ⇒ retryable)
+        } // dropped reply is also acceptable (unclear â‡’ retryable)
     }
 
     // Health is marked failed, supervisor future resolves, metric counts it.
@@ -242,6 +248,7 @@ async fn healthy_pipeline_does_not_mark_failed() {
         reorder_capacity: 8,
         completion_capacity: 4,
         commit: CommitConfig::default(),
+        lane_batch: chronos_mq::batching::BatchPolicy::default(),
         metrics: None,
     };
     let handle = spawn_dispatcher_v2_supervised(
