@@ -1,9 +1,9 @@
 //! Production protocol-v2 benchmark (Issue #13).
 //!
 //! Drives the REAL production path end-to-end over TCP:
-//! TCP ingress → framing → producer identity/seq → dispatcher sequencer →
-//! lane append+sync → completion → reorder → commit journal sync →
-//! dedup persistence sync → durable ProduceAck observed by the client.
+//! TCP ingress â†’ framing â†’ producer identity/seq â†’ dispatcher sequencer â†’
+//! lane append+sync â†’ completion â†’ reorder â†’ commit journal sync â†’
+//! dedup persistence sync â†’ durable ProduceAck observed by the client.
 //!
 //! Axises: concurrency 1/4/16/64, payload 256B/1KiB/4KiB, key cardinality
 //! 1/64/4096, distributions uniform/hot/skewed, plus a duplicate-retry
@@ -40,6 +40,37 @@ fn warmup() -> u64 {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(200)
+}
+/// Issue #14 sweep knobs. Defaults reproduce the Phase 2 baseline exactly
+/// (commit 64/1ms fixed semantics lane 64/1ms) except bench-default lanes
+/// are adaptive-true only when BENCH_ADAPTIVE=1; see docs/BENCHMARK.md §1a.
+fn bench_batch() -> (usize, Duration, bool) {
+    let max_batch = std::env::var("BENCH_COMMIT_BATCH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(64);
+    let wait_ms: u64 = std::env::var("BENCH_COMMIT_WAIT_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let adaptive = std::env::var("BENCH_ADAPTIVE")
+        .map(|v| v == "1")
+        .unwrap_or(false);
+    (max_batch, Duration::from_millis(wait_ms), adaptive)
+}
+fn bench_lane() -> chronos_mq::batching::BatchPolicy {
+    let max_batch = std::env::var("BENCH_LANE_BATCH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(64);
+    let wait_ms: u64 = std::env::var("BENCH_LANE_WAIT_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let adaptive = std::env::var("BENCH_ADAPTIVE")
+        .map(|v| v == "1")
+        .unwrap_or(false);
+    chronos_mq::batching::BatchPolicy::new(max_batch, Duration::from_millis(wait_ms), adaptive)
 }
 
 fn percentile(sorted: &mut [Duration], p: f64) -> Duration {
@@ -148,10 +179,15 @@ async fn start_broker(
         },
         reorder_capacity: 4096,
         completion_capacity: 512,
-        commit: CommitConfig {
-            max_batch: 64,
-            max_wait: Duration::from_millis(1),
+        commit: {
+            let (mb, mw, ad) = bench_batch();
+            CommitConfig {
+                max_batch: mb,
+                max_wait: mw,
+                adaptive: ad,
+            }
         },
+        lane_batch: bench_lane(),
         metrics: Some(metrics),
     };
     let lane_count = config.lane_count;
@@ -182,7 +218,7 @@ async fn start_broker(
         shutdown_rx,
     ));
     // The server JoinHandle is returned to run_case, which signals shutdown
-    // after the workload and awaits termination (bounded) — never discarded.
+    // after the workload and awaits termination (bounded) â€” never discarded.
     (addr, shutdown, dispatcher, server)
 }
 
@@ -398,10 +434,11 @@ fn main() {
                     assert_eq!(dup_ok, 1, "case {case_name} duplicate verification failed");
                     let _ = std::fs::remove_dir_all(&root);
                     let (la, ls, cw, js, dd) = metrics.stage_means_us();
+                    let lc = metrics.lane_collect_mean_us();
                     let lh = metrics.lane_batch_hist();
                     let jh = metrics.journal_batch_hist();
                     println!(
-                        "case={case_name} records={n} stored={stored} dup_ok={dup_ok} throughput={:.0} rec/s {:.2} MB/s p50={:?} p95={:?} p99={:?} dup_retry_p50={:?} dup_retry_mean={:?} | stage_means_us append={la:.0} lane_sync={ls:.0} completion_wait={cw:.0} journal_sync={js:.0} dedup_sync={dd:.0} | lane_hist={lh:?} journal_hist={jh:?} metrics={:?}",
+                        "case={case_name} records={n} stored={stored} dup_ok={dup_ok} throughput={:.0} rec/s {:.2} MB/s p50={:?} p95={:?} p99={:?} dup_retry_p50={:?} dup_retry_mean={:?} | stage_means_us lane_collect={lc:.0} append={la:.0} lane_sync={ls:.0} completion_wait={cw:.0} journal_sync={js:.0} dedup_sync={dd:.0} | lane_hist={lh:?} journal_hist={jh:?} metrics={:?}",
                         n as f64 / elapsed.as_secs_f64(),
                         n as f64 * case.payload as f64 / elapsed.as_secs_f64() / 1e6,
                         percentile(&mut lats, 0.50),
