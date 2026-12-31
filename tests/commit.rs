@@ -21,6 +21,7 @@ fn entry(sequence: u64, partition: u32, offset: u64) -> JournalEntry {
         partition: PartitionId(partition),
         offset: LogOffset(offset),
         visible_end: LogOffset(offset + 1),
+        producer: None,
     }
 }
 

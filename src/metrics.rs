@@ -40,6 +40,12 @@ pub struct Metrics {
     pub completion_channel_wait_samples: AtomicU64,
     pub journal_sync_ns: AtomicU64,
     pub journal_sync_samples: AtomicU64,
+    /// Issue #15: journal write (append) time split from sync time, and
+    /// one recovery-timing sample per open (not per record).
+    pub journal_append_ns: AtomicU64,
+    pub journal_append_samples: AtomicU64,
+    pub journal_recovery_ns: AtomicU64,
+    pub journal_recovery_samples: AtomicU64,
     pub dedup_sync_ns: AtomicU64,
     pub dedup_sync_samples: AtomicU64,
     pub lane_batches: AtomicU64,
@@ -100,6 +106,10 @@ impl Default for Metrics {
             completion_channel_wait_samples: AtomicU64::new(0),
             journal_sync_ns: AtomicU64::new(0),
             journal_sync_samples: AtomicU64::new(0),
+            journal_append_ns: AtomicU64::new(0),
+            journal_append_samples: AtomicU64::new(0),
+            journal_recovery_ns: AtomicU64::new(0),
+            journal_recovery_samples: AtomicU64::new(0),
             dedup_sync_ns: AtomicU64::new(0),
             dedup_sync_samples: AtomicU64::new(0),
             lane_batches: AtomicU64::new(0),

@@ -51,7 +51,7 @@ All integers are unsigned big-endian. Every frame: `opcode (1 byte) | body_len (
 | `0x30` CommitOffset | client → broker | `partition, offset u64, group_len u16, group` |
 | `0x31` CommitAck | broker → client | `partition, committed u64, status u8` (0 ok, 1 rejected) |
 
-A `ProduceAck` is sent only after the record's lane segment, the commit journal entry, **and** the producer dedup mapping (`producer-dedup.journal`) are synced. Retries of an already-committed `(producer_id, producer_seq)` return the original global sequence and store nothing; sequence gaps are rejected. Fetch never returns records beyond the durable watermark. See [docs/DURABILITY.md](docs/DURABILITY.md#protocol-v2-producer-dedup-over-tcp) for the full semantics, and `tests/end_to_end.rs` for a runnable TCP-level walkthrough.
+A `ProduceAck` is sent only after the record's lane segment **and** the commit journal entry — which since Issue #15 also carries the producer dedup mapping in the same entry — are synced (one sync, atomic commit+dedup; `producer-dedup.journal` is legacy-compatible read fallback only). Retries of an already-committed `(producer_id, producer_seq)` return the original global sequence and store nothing; sequence gaps are rejected. Fetch never returns records beyond the durable watermark. See [docs/DURABILITY.md](docs/DURABILITY.md#protocol-v2-producer-dedup-over-tcp) for the full semantics, and `tests/end_to_end.rs` for a runnable TCP-level walkthrough.
 
 ## Engineering principles
 
