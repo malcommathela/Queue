@@ -133,6 +133,47 @@ batch — verify with a before/after run if you need a number.
   different client shape. Section 2 below is the pipelined comparison,
   and it is explicitly legacy-v1 for chronos-mq.
 
+### 1b. Issue #15 (unified commit+dedup journal) — before/after
+
+Measured 2026-12-31 on the same host right after merging the §1 baseline:
+500 records/case single-iteration (`BENCH_RECORDS=500 BENCH_WARMUP=0 cargo
+bench --bench v2_production_bench -- --sample-size 1`). The change moves the
+dedup mapping into the commit-journal v2 entry, so one journal sync makes
+both durable and the old `producer-dedup.journal` sync leaves the ack path.
+Correctness first: **every case keeps `dup_ok=1` and `stored == records`**
+in both runs — no dedup semantic changed.
+
+**End-to-end percentiles did not move measurably on this host**, and that is
+expected, not a bug: at c1–c16 the ack latency is dominated by the ~15.6 ms
+Windows `tokio::time` sleep tick in completion collection (see §1), which
+swamps the ~1 ms dedup sync that was removed. What the stage means show is
+the structural change itself:
+
+| Case | before: journal sync | before: dedup sync | after: journal sync | after: dedup sync |
+|---|---:|---:|---:|---:|
+| v2/c1/256B | 1,190 µs | 1,006 µs | 829 µs | 0 |
+| v2/c4/256B | 1,247 µs | 1,166 µs | 891 µs | 0 |
+| v2/c16/256B | 1,229 µs | 1,046 µs | 1,189 µs | 0 |
+| v2/c64/256B | 800 µs | 649 µs | 587 µs | 0 |
+| v2/c4/4KiB | 931 µs | 873 µs | 839 µs | 0 |
+
+(`journal sync` before/after are single-iteration stage samples; the dedup
+sync going to exactly 0 samples is asserted by
+`tests/unified_journal.rs::unified_path_has_no_dedup_sync_samples`.)
+
+After-run end-to-end (medians across the 11 iterations, 500 records each):
+c1 64 rec/s p50 15.6 ms · c4 258–266 rec/s p50 15.5 ms · c16 1,002 rec/s
+p50 15.5 ms · c64 ≈5,200–8,200 rec/s p50 ≈5–11 ms — i.e. within run-to-run
+noise of the §1 ladder. The win of #15 is one fewer fsync per batch on the
+ack critical path (visible once the timer tick no longer dominates, e.g. on
+Linux or with adaptive batching from #14) plus a single atomic
+commit+dedup record; it is not a visible p50 change on this Windows host,
+and this section does not claim otherwise. Atomicity guarantee: a crash
+before the journal sync loses both the commit and the mapping (producer
+retry is safe — at-least-once, NOT exactly-once); a crash after the sync
+but before ACK leaves commit+mapping durable, so the retry resolves as
+Duplicate with the original global sequence.
+
 ## 2. Legacy v1 vs NATS JetStream (comparison only — NOT production v2)
 
 Everything in this section uses `cargo bench --bench end_to_end_bench`,

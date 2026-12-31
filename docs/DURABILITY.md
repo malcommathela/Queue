@@ -19,7 +19,9 @@ meaning of producer acknowledgement in this broker.
   record but disconnects before committing its offset will see it again. Protocol v2
   (see below) adds producer identity + dedup for **producers**: a retry with the same
   `(producer_id, producer_seq)` after an ambiguous disconnect is resolved against the
-  persisted dedup journal and acked as a duplicate with the original global sequence,
+  persisted dedup state (the unified commit journal since Issue #15; the legacy
+  `producer-dedup.journal` for pre-#15 data) and acked as a duplicate with the original
+  global sequence,
   storing nothing new. That makes produce effectively-once per producer sequence;
   exactly-once *delivery* to consumers is still not claimed.
 - Producer sequence IDs, per-lane log offsets, physical positions, and consumer group
@@ -40,15 +42,17 @@ For each record, in this exact order:
 6. **Group commit**: retired entries are collected into one batch (up to
    `CommitConfig::max_batch`, waiting up to `max_wait` for more completions; default
    wait 0 drains only already-queued completions). The batch is appended to the commit
-   journal in one `write_all` and the journal is `sync_all`ed.
+   journal in one `write_all` and the journal is `sync_all`ed. **Issue #15:** each
+   v2 journal entry ALSO carries its `(producer_id, producer_seq)` mapping, so this
+   single sync makes the commit AND its dedup mapping durable atomically — there is
+   no separate dedup-file sync on the ack path.
 7. **Publish + ack**: only after the journal sync returns does the coordinator advance
    `DurableVisibility` and send `Ack { sequence }` to the producer channel
    (`spawn_dispatcher_with_acks`). Producers using plain `spawn_dispatcher` get no acks.
    On the TCP wire, protocol v2 (`spawn_dispatcher_v2`) replies to each produce with a
-   `ProduceAck` only after steps 2–6, plus (step 6.5) the dedup mapping
-   `(producer_id, producer_seq) -> global_sequence` is appended to
-   `producer-dedup.journal` and synced — before the ack leaves the broker. Legacy v1
-   frames on the same listener remain fire-and-forget.
+   `ProduceAck` only after steps 2–6 — the dedup mapping is inside the step-6 journal
+   entry, synced by the same `sync_all`. Legacy v1 frames on the same listener remain
+   fire-and-forget.
 
 Why this ordering is safe: a journal entry is never written for data that is not
 already synced in its lane file (steps 2–3 precede 4–6), and visibility/acks never
@@ -140,15 +144,26 @@ Semantics:
   memory so pipelined sends from the same producer validate in order; the reservation
   is not durable — after a crash only *recorded* (acked) mappings survive, and an
   unacked retry correctly re-accepts.
-- **Dedup record before ack**: after the commit-journal sync, the coordinator appends
-  the mapping to `producer-dedup.journal` (27-byte CRC32 entries, torn final entry
-  truncated on recovery, mid-file corruption is a hard error) and syncs it, *then*
-  advances visibility and sends the ack. A crash between journal sync and dedup sync
-  leaves the record committed-but-unmapped: recovery truncates lane logs to the
-  journal watermark (so the record survives), and the producer's retry re-accepts and
-  stores a second copy — at-least-once produce across that narrow window, never a
-  lost acked record. (Both syncs completing before the ack is what makes the common
-  retry path duplicate-free.)
+- **Dedup record before ack (unified journal, Issue #15)**: the mapping
+  `(producer_id, producer_seq) -> global_sequence` is written INSIDE the commit-journal
+  entry (v2 frame: flags + producer_id u16 + producer_seq u64, 48 bytes total; v1
+  entries without a producer stay 37 bytes and are never reinterpreted — recovery
+  dispatches strictly by the length prefix and version byte). The single journal
+  `sync_all` therefore makes commit and mapping durable together, before visibility
+  advances and the ack leaves. Crash semantics:
+  - crash **before** the journal sync: neither commit nor mapping survives (torn tail
+    truncated at recovery); the producer's unacked retry re-accepts and stores once —
+    at-least-once, **not exactly-once**;
+  - crash **after** the sync but before ACK: commit + mapping are durable; recovery
+    rebuilds the dedup maps from the journal and the retry resolves as Duplicate with
+    the original global sequence, storing nothing. (Previously this window left the
+    record committed-but-unmapped and the retry stored a second copy.)
+  `producer-dedup.journal` is now read-only legacy fallback: pre-#15 mappings in it are
+  still loaded at open, new writes never touch it, and a journal/legacy disagreement at
+  open is a fatal corruption (fail-stop, no ack). Recovery counts (`v1_entries`,
+  `v2_entries`, `dedup_mappings_rebuilt`) are logged at startup; journal append/sync
+  and recovery are sampled per batch/open in `Metrics`
+  (`journal_append_*` / `journal_sync_*` / `journal_recovery_*`), never per record.
 - **Fetch** reads with a fresh `LogReader` per request, from an explicit offset or the
   group's committed offset, capped at the durable visibility end for the partition —
   consumers never see beyond the watermark, and records are returned in partition
