@@ -369,6 +369,7 @@ async fn journal_referencing_missing_lane_data_fails_startup() {
             partition: PartitionId(0),
             offset: LogOffset(5),
             visible_end: LogOffset(6),
+            producer: None,
         });
         tokio::fs::write(root.join("commit.journal"), &bytes)
             .await
