@@ -488,4 +488,42 @@ impl DedupStore {
     pub fn last_seq(&self, producer_id: u16) -> Option<u64> {
         self.last_seq.get(&producer_id).copied()
     }
+
+    /// Issue #15: seed in-memory dedup state from unified-journal recovery
+    /// (and from entries appended since open) WITHOUT writing the legacy
+    /// dedup file — the mapping is already durable in the commit journal.
+    /// Legacy-file state loaded at `open` is preserved; journal mappings
+    /// for the same (producer, seq) must agree (same global sequence), or
+    /// recovery is inconsistent and this returns Err.
+    pub fn seed_from_journal(
+        &mut self,
+        mappings: &[((u16, u64), u64)],
+    ) -> Result<(), crate::storage::StorageError> {
+        for &((pid, pseq), global) in mappings {
+            if let Some(existing) = self.by_seq.get(&(pid, pseq)) {
+                if *existing != global {
+                    return Err(crate::storage::StorageError::Corruption {
+                        path: self.path.clone(),
+                        byte_offset: 0,
+                        reason: "journal dedup mapping disagrees with legacy dedup file",
+                    });
+                }
+                continue;
+            }
+            self.by_seq.insert((pid, pseq), global);
+            let last = self.last_seq.entry(pid).or_insert(0);
+            if pseq > *last {
+                *last = pseq;
+            }
+        }
+        Ok(())
+    }
+
+    /// In-memory-only record (Issue #15): durability already established
+    /// by the unified journal sync; this just mirrors the mapping into
+    /// the dedup maps so subsequent `check` calls see it.
+    pub fn record_in_memory(&mut self, producer_id: u16, producer_seq: u64, global: u64) {
+        self.by_seq.insert((producer_id, producer_seq), global);
+        self.last_seq.insert(producer_id, producer_seq);
+    }
 }

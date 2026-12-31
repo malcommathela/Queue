@@ -399,13 +399,27 @@ pub fn spawn_dispatcher_v2_supervised(
         supervise_metrics,
         async move {
             use crate::netproto::{DedupStore, DedupVerdict};
+            let recover_t0 = tokio::time::Instant::now();
             let mut journal = CommitJournal::open(&config.storage_root).await?;
-            let dedup = Arc::new(tokio::sync::Mutex::new(
-                DedupStore::open(&config.storage_root).await?,
-            ));
+            if let Some(m) = &config.metrics {
+                m.stage_observe(
+                    &m.journal_recovery_ns,
+                    &m.journal_recovery_samples,
+                    recover_t0.elapsed(),
+                );
+            }
+            let mut dedup_store = DedupStore::open(&config.storage_root).await?;
+            // Issue #15: unified journal is authoritative for mappings it
+            // carries (v2 entries); legacy dedup file state loaded above is
+            // kept for pre-#15 data. Disagreement = corruption, fail-stop.
+            dedup_store.seed_from_journal(&journal.dedup_mappings)?;
+            let dedup = Arc::new(tokio::sync::Mutex::new(dedup_store));
             tracing::info!(
                 entries = journal.entry_count(),
                 torn_tail_bytes = journal.recovery().torn_tail_truncated_bytes,
+                v1_entries = journal.recovery().v1_entries,
+                v2_entries = journal.recovery().v2_entries,
+                dedup_rebuilt = journal.recovery().dedup_mappings_rebuilt,
                 watermark = ?journal.watermark(),
                 "commit journal recovered"
             );
@@ -487,35 +501,26 @@ pub fn spawn_dispatcher_v2_supervised(
                         let jt0 = coordinator_metrics
                             .as_ref()
                             .map(|_| tokio::time::Instant::now());
-                        journal.append_batch(&entries).await?;
-                        if let (Some(m), Some(t0)) = (&coordinator_metrics, jt0) {
+                        let (write_ns, sync_ns) = journal.append_batch_timed(&entries).await?;
+                        if let Some(m) = &coordinator_metrics {
+                            let _ = jt0;
                             m.stage_observe(
-                                &m.journal_sync_ns,
-                                &m.journal_sync_samples,
-                                t0.elapsed(),
+                                &m.journal_append_ns,
+                                &m.journal_append_samples,
+                                write_ns,
                             );
+                            m.stage_observe(&m.journal_sync_ns, &m.journal_sync_samples, sync_ns);
                             m.observe_journal_batch(retired_now.len());
                         }
-                        // 2) durable dedup mappings for the whole batch (one sync)
-                        //    before any ack leaves
+                        // 2) Issue #15: dedup mappings are IN the journal
+                        // entries above — the single journal sync already
+                        // made them durable. Mirror into DedupStore memory
+                        // only (no second sync on the ack critical path).
                         {
-                            let batch: Vec<(u16, u64, u64)> = retired_now
-                                .iter()
-                                .filter_map(|one| {
-                                    one.producer.map(|(pid, pseq)| (pid, pseq, one.sequence))
-                                })
-                                .collect();
-                            let dt0 = coordinator_metrics
-                                .as_ref()
-                                .map(|_| tokio::time::Instant::now());
-                            coordinator_dedup.lock().await.record_batch(&batch).await?;
-                            if let (Some(m), Some(t0)) = (&coordinator_metrics, dt0) {
-                                if !batch.is_empty() {
-                                    m.stage_observe(
-                                        &m.dedup_sync_ns,
-                                        &m.dedup_sync_samples,
-                                        t0.elapsed(),
-                                    );
+                            let mut guard = coordinator_dedup.lock().await;
+                            for one in &retired_now {
+                                if let Some((pid, pseq)) = one.producer {
+                                    guard.record_in_memory(pid, pseq, one.sequence);
                                 }
                             }
                         }
@@ -557,8 +562,7 @@ pub fn spawn_dispatcher_v2_supervised(
                         coordinator_dedup
                             .lock()
                             .await
-                            .record_batch(&[(pid, pseq, one.sequence)])
-                            .await?;
+                            .record_in_memory(pid, pseq, one.sequence);
                     }
                     if let Some(metrics) = &coordinator_metrics {
                         metrics.inc(&metrics.journal_batches);
@@ -794,13 +798,15 @@ fn spawn_pipeline(
                         let jt0 = coordinator_metrics
                             .as_ref()
                             .map(|_| tokio::time::Instant::now());
-                        journal.append_batch(&entries).await?;
-                        if let (Some(m), Some(t0)) = (&coordinator_metrics, jt0) {
+                        let (write_ns, sync_ns) = journal.append_batch_timed(&entries).await?;
+                        if let Some(m) = &coordinator_metrics {
+                            let _ = jt0;
                             m.stage_observe(
-                                &m.journal_sync_ns,
-                                &m.journal_sync_samples,
-                                t0.elapsed(),
+                                &m.journal_append_ns,
+                                &m.journal_append_samples,
+                                write_ns,
                             );
+                            m.stage_observe(&m.journal_sync_ns, &m.journal_sync_samples, sync_ns);
                             m.observe_journal_batch(retired_now.len());
                         }
                         if let Some(metrics) = &coordinator_metrics {
