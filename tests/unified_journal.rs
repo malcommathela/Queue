@@ -345,3 +345,191 @@ async fn unified_path_has_no_dedup_sync_samples() {
         .unwrap();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// CodeRabbit #23 (commit.rs:392): a length prefix sized for v1 (33) with a
+/// version byte damaged to 2 must NOT panic the recovery slicer. Final entry
+/// truncates; non-final is Corruption. (Pre-fix: buf[9..48] on a 37B buffer.)
+#[tokio::test]
+async fn v1_length_with_v2_version_byte_does_not_panic() {
+    let root = temp_root("vlen-mismatch");
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join(JOURNAL_FILE_NAME);
+    // Valid v1 entry, then version byte flipped to 2 (length still 33).
+    let mut bad = encode_entry(&v2_entry(1, 0, 1, None));
+    bad[4] = JOURNAL_VERSION_V2;
+    let mut bytes = encode_entry(&v2_entry(0, 0, 0, None));
+    bytes.extend(bad);
+    std::fs::write(&path, &bytes).unwrap();
+    // Final entry: must truncate, not panic, prefix survives.
+    let j = CommitJournal::open(&root).await.unwrap();
+    assert_eq!(j.watermark(), Some(0));
+    assert_eq!(j.entry_count(), 1);
+    let _ = std::fs::remove_dir_all(&root);
+
+    // Non-final: another valid entry follows -> Corruption, still no panic.
+    let root = temp_root("vlen-mismatch-mid");
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join(JOURNAL_FILE_NAME);
+    let mut bad = encode_entry(&v2_entry(1, 0, 1, None));
+    bad[4] = JOURNAL_VERSION_V2;
+    let mut bytes = encode_entry(&v2_entry(0, 0, 0, None));
+    bytes.extend(bad);
+    bytes.extend(encode_entry(&v2_entry(2, 0, 2, None)));
+    std::fs::write(&path, &bytes).unwrap();
+    assert!(
+        CommitJournal::open(&root).await.is_err(),
+        "non-final version/length mismatch must be Corruption"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// CodeRabbit #23 (commit.rs:317): a complete v1 entry with damaged length
+/// followed by a short fragment must NOT be silently truncated as one tail
+/// (the old code used a 48B allowance for every damaged length).
+#[tokio::test]
+async fn damaged_length_v1_entry_plus_fragment_is_corruption_not_tail() {
+    let root = temp_root("dmg-len-v1");
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join(JOURNAL_FILE_NAME);
+    let mut damaged = encode_entry(&v2_entry(0, 0, 0, None));
+    damaged[0] ^= 0xFF; // corrupt length prefix only
+    let mut bytes = damaged;
+    bytes.extend_from_slice(&[0xAB; 8]); // torn fragment of the NEXT write
+    std::fs::write(&path, &bytes).unwrap();
+    // Total remaining = 37+8=45 <= 48 (old allowance) but > 37 (v1 size):
+    // must be Corruption, not a silent truncate dropping the v1 entry.
+    assert!(
+        CommitJournal::open(&root).await.is_err(),
+        "complete v1 entry + fragment must not truncate as one tail"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// CodeRabbit #23 (commit.rs:412): unknown v2 flag bits (e.g. 0x03, 0xFF)
+/// with a VALID CRC must be rejected, not silently decoded as producer.
+#[tokio::test]
+async fn v2_unknown_flag_bits_rejected() {
+    for flags in [0x03u8, 0xFF, 0x02] {
+        let root = temp_root("badflags");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join(JOURNAL_FILE_NAME);
+        let mut e = encode_entry(&v2_entry(0, 0, 0, Some((1, 0))));
+        e[9] = flags;
+        // Recompute CRC over version..end like the writer does.
+        // crc field is bytes 5..9; data = version byte + bytes[9..]
+        let mut crc_data = Vec::with_capacity(e.len() - 9);
+        crc_data.push(e[4]);
+        crc_data.extend_from_slice(&e[9..]);
+        let crc = chronos_mq::storage::crc32(&crc_data);
+        e[5..9].copy_from_slice(&crc.to_be_bytes());
+        std::fs::write(&path, &e).unwrap();
+        assert!(
+            CommitJournal::open(&root).await.is_err(),
+            "flags={flags:#04x} must be rejected"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+/// CodeRabbit #23 major (netproto.rs:527): record_in_memory must keep
+/// last_seq monotonic. Admit 0 and 1 (check reserves), commit 0, then a
+/// retry of 1 must NOT be re-accepted (pre-fix it was: last_seq rewound to
+/// 0, retry passed check, double-journaled, journal unopenable).
+#[tokio::test]
+async fn record_in_memory_keeps_last_seq_monotonic() {
+    let root = temp_root("mono-lastseq");
+    let mut store = DedupStore::open(&root).await.unwrap();
+    assert!(matches!(store.check(3, 0), DedupVerdict::Accept));
+    assert!(matches!(store.check(3, 1), DedupVerdict::Accept));
+    store.record_in_memory(3, 0, 0);
+    // Retry of in-flight seq 1: must NOT be Accept (out-of-order or dup).
+    let verdict = store.check(3, 1);
+    assert!(
+        !matches!(verdict, DedupVerdict::Accept),
+        "in-flight retry re-accepted after earlier commit: {verdict:?}"
+    );
+    // And seq 2 (next after the reservation) IS acceptable.
+    assert!(matches!(store.check(3, 2), DedupVerdict::Accept));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// End-to-end version of the major finding: two produces admitted for one
+/// producer, first commits, retry of the second (still in flight on another
+/// connection) must not double-store; journal reopens cleanly afterwards.
+#[tokio::test]
+async fn inflight_retry_after_earlier_commit_does_not_poison_journal() {
+    let root = temp_root("inflight-retry");
+    {
+        let (tx, rx) = mpsc::channel::<IngressMessage>(64);
+        let handle = spawn_dispatcher_v2_supervised(
+            rx,
+            dispatcher_config(root.clone(), None),
+            Arc::new(DurableVisibility::new()),
+            Arc::new(PipelineHealth::new()),
+        )
+        .unwrap();
+        // Two concurrent in-flight produces from same producer via two tx clones.
+        let tx2 = tx.clone();
+        let (r0_tx, r0_rx) = tokio::sync::oneshot::channel();
+        let (r1_tx, r1_rx) = tokio::sync::oneshot::channel();
+        tx.send(IngressMessage {
+            key: b"k".to_vec(),
+            value: b"v".to_vec(),
+            producer: Some((4, 0)),
+            resp: Some(r0_tx),
+        })
+        .await
+        .unwrap();
+        tx2.send(IngressMessage {
+            key: b"k".to_vec(),
+            value: b"v".to_vec(),
+            producer: Some((4, 1)),
+            resp: Some(r1_tx),
+        })
+        .await
+        .unwrap();
+        let a0 = tokio::time::timeout(Duration::from_secs(20), r0_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(a0.status, 0);
+        // Retry seq1 while original may still be in flight: whatever the
+        // verdict, it must not store a second copy — proven below by the
+        // journal reopening and containing exactly 2 mappings.
+        let (rr_tx, rr_rx) = tokio::sync::oneshot::channel();
+        tx.send(IngressMessage {
+            key: b"k".to_vec(),
+            value: b"v".to_vec(),
+            producer: Some((4, 1)),
+            resp: Some(rr_tx),
+        })
+        .await
+        .unwrap();
+        let _retry = tokio::time::timeout(Duration::from_secs(20), rr_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let a1 = tokio::time::timeout(Duration::from_secs(20), r1_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(a1.status, 0);
+        drop(tx);
+        drop(tx2);
+        let _ = tokio::time::timeout(Duration::from_secs(20), handle)
+            .await
+            .expect("shutdown timeout")
+            .unwrap()
+            .unwrap();
+    }
+    // Journal must reopen cleanly with exactly the two committed mappings.
+    let j = CommitJournal::open(&root).await.unwrap();
+    assert_eq!(
+        j.dedup_mappings.len(),
+        2,
+        "retry double-stored: {:?}",
+        j.dedup_mappings
+    );
+    drop(j);
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -524,6 +524,13 @@ impl DedupStore {
     /// the dedup maps so subsequent `check` calls see it.
     pub fn record_in_memory(&mut self, producer_id: u16, producer_seq: u64, global: u64) {
         self.by_seq.insert((producer_id, producer_seq), global);
-        self.last_seq.insert(producer_id, producer_seq);
+        // Monotonic (CodeRabbit #23 major): committing seq N must not lower
+        // the cursor below a later reservation, or an in-flight retry of
+        // N+1 would be re-accepted, double-journaled, and then make
+        // seed_from_journal fail on every restart.
+        let last = self.last_seq.entry(producer_id).or_insert(0);
+        if producer_seq > *last {
+            *last = producer_seq;
+        }
     }
 }

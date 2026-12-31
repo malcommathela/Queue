@@ -314,8 +314,28 @@ impl CommitJournal {
                 x if x == ENTRY_FIXED_AFTER_LEN => ENTRY_BYTES,
                 x if x == V2_AFTER_LEN => ENTRY_BYTES_V2,
                 _ => {
-                    let is_final = remaining <= ENTRY_BYTES_V2 as u64;
-                    if is_final {
+                    // Damaged length prefix (CodeRabbit #23): the torn-tail
+                    // allowance must match the entry's OWN version size, or a
+                    // complete 37B v1 entry + <=11B fragment would be silently
+                    // dropped as one tail. Read byte 4 (the version; present
+                    // since remaining >= ENTRY_BYTES > 5) and only truncate
+                    // when the whole remainder fits that version's entry.
+                    let mut ver_buf = [0u8; 5];
+                    let mut got = 0;
+                    while got < 5 {
+                        match file.read(&mut ver_buf[got..]).await {
+                            Ok(0) => break,
+                            Ok(n) => got += n,
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
+                    let limit = if got == 5 && ver_buf[4] == JOURNAL_VERSION_V2 {
+                        ENTRY_BYTES_V2 as u64
+                    } else {
+                        ENTRY_BYTES as u64
+                    };
+                    if remaining <= limit {
                         torn = Some(offset);
                         break;
                     }
@@ -347,6 +367,26 @@ impl CommitJournal {
                 break;
             }
             let version = buf[4];
+            // Length/version agreement BEFORE any slicing (CodeRabbit #23):
+            // a damaged version byte must never size the buffer for one
+            // version and slice it as the other (panic). Mismatch on the
+            // final entry truncates; otherwise corruption.
+            let version_len_ok = match version {
+                JOURNAL_VERSION => entry_len == ENTRY_FIXED_AFTER_LEN && buf.len() == ENTRY_BYTES,
+                JOURNAL_VERSION_V2 => entry_len == V2_AFTER_LEN && buf.len() == ENTRY_BYTES_V2,
+                _ => true, // unknown version handled below (truncate/corruption)
+            };
+            if !version_len_ok {
+                if is_final {
+                    torn = Some(offset);
+                    break;
+                }
+                return Err(StorageError::Corruption {
+                    path: path.clone(),
+                    byte_offset: offset,
+                    reason: "journal entry version/length mismatch",
+                });
+            }
             let stored_crc = u32::from_be_bytes(buf[5..9].try_into().unwrap());
             let (entry, is_v2) = match version {
                 JOURNAL_VERSION => {
@@ -409,6 +449,15 @@ impl CommitJournal {
                         });
                     }
                     let flags = buf[9];
+                    // Accept ONLY 0 or FLAG_HAS_PRODUCER (CodeRabbit #23):
+                    // unknown bits are corruption, even with a valid CRC.
+                    if flags != 0 && flags != FLAG_HAS_PRODUCER {
+                        return Err(StorageError::Corruption {
+                            path: path.clone(),
+                            byte_offset: offset,
+                            reason: "v2 journal entry flags invalid",
+                        });
+                    }
                     let producer = if flags & FLAG_HAS_PRODUCER != 0 {
                         Some((
                             u16::from_be_bytes(buf[10..12].try_into().unwrap()),
