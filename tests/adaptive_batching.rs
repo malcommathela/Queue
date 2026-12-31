@@ -445,8 +445,114 @@ async fn no_ack_before_required_syncs() {
     assert!(metrics.lane_collect_samples.load(Ordering::Relaxed) >= 1);
     assert!(metrics.lane_sync_samples.load(Ordering::Relaxed) >= 1);
     assert!(metrics.journal_sync_samples.load(Ordering::Relaxed) >= 1);
+    // Polling pattern (see ack_pending_while_completion_channel_blocked):
+    // acks only ever appeared after the metrics above recorded their syncs.
+    assert!(metrics.dedup_sync_samples.load(Ordering::Relaxed) >= 1);
     // Collect mean must be finite and (sparse adaptive) small vs 1ms bound*10.
     assert!(metrics.lane_collect_mean_us() < 50_000.0);
+    drop(tx);
+    let _ = tokio::time::timeout(Duration::from_secs(20), handle)
+        .await
+        .expect("shutdown timeout")
+        .unwrap()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Finding 3 (expired-deadline precedence): with a biased select, an item
+/// that becomes ready AFTER the deadline must not join the batch. The
+/// second item arrives well past the 50ms deadline; collect must stop at
+/// the deadline with only the first item, and the late item must remain
+/// queued for the NEXT batch (not consumed/lost).
+#[tokio::test]
+async fn expired_deadline_beats_ready_receive() {
+    let policy = BatchPolicy::fixed(64, Duration::from_millis(50));
+    let (tx, mut rx) = mpsc::channel::<u64>(16);
+    let feeder = tokio::spawn(async move {
+        tx.send(1u64).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let _ = tx.send(2u64).await;
+    });
+    let first = rx.recv().await.unwrap();
+    let (items, closed, _elapsed) = collect_batch(first, &mut rx, &policy, 1).await;
+    assert_eq!(items, vec![1u64], "late item must not join after deadline");
+    assert!(!closed);
+    let second = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("second item lost")
+        .expect("channel closed unexpectedly");
+    assert_eq!(second, 2);
+    feeder.abort();
+}
+
+/// Finding 5 (strengthened ack ordering, metrics-ordered): the producer
+/// ACK must not resolve before the required syncs have been SAMPLED as
+/// complete. With max_batch=1/max_wait=0 every record traverses
+/// append -> lane sync -> completion -> journal sync -> dedup sync -> ack
+/// serially, so at the moment each ACK resolves, the lane_sync and
+/// journal_sync sample counters must already include that record's sync.
+/// If ack were moved before either sync, the counter check right after
+/// receiving the ack would observe a count lagging the ack number.
+/// Polling is done by reference so the oneshot is never consumed early.
+#[tokio::test]
+async fn ack_waits_for_required_syncs_metrics_order() {
+    let root = temp_root("ack-metrics-order");
+    let (tx, rx) = mpsc::channel::<IngressMessage>(16);
+    let metrics = Arc::new(Metrics::new());
+    let mut cfg = config(
+        root.clone(),
+        BatchPolicy::fixed(1, Duration::ZERO),
+        CommitConfig {
+            max_batch: 1,
+            max_wait: Duration::ZERO,
+            adaptive: false,
+        },
+    );
+    cfg.lane_count = 1;
+    cfg.metrics = Some(metrics.clone());
+    let handle = spawn_dispatcher_v2_supervised(
+        rx,
+        cfg,
+        Arc::new(DurableVisibility::new()),
+        Arc::new(PipelineHealth::new()),
+    )
+    .unwrap();
+    for i in 0..5u64 {
+        let (resp_tx, mut resp_rx) = tokio::sync::oneshot::channel();
+        tx.send(IngressMessage {
+            key: b"k".to_vec(),
+            value: b"v".to_vec(),
+            producer: Some((9, i)),
+            resp: Some(resp_tx),
+        })
+        .await
+        .unwrap();
+        let ack = tokio::time::timeout(Duration::from_secs(20), &mut resp_rx)
+            .await
+            .expect("ack timeout")
+            .expect("ack sender dropped");
+        assert_eq!(ack.status, 0);
+        assert_eq!(ack.global_sequence, i);
+        // The syncs for THIS record must already be sampled complete.
+        let lane = metrics.lane_sync_samples.load(Ordering::Relaxed);
+        let journal = metrics.journal_sync_samples.load(Ordering::Relaxed);
+        let dedup = metrics.dedup_sync_samples.load(Ordering::Relaxed);
+        assert!(
+            lane > i,
+            "ack {i} resolved before lane sync sampled ({lane} < {})",
+            i + 1
+        );
+        assert!(
+            journal > i,
+            "ack {i} resolved before journal sync sampled ({journal} < {})",
+            i + 1
+        );
+        assert!(
+            dedup > i,
+            "ack {i} resolved before dedup sync sampled ({dedup} < {})",
+            i + 1
+        );
+    }
     drop(tx);
     let _ = tokio::time::timeout(Duration::from_secs(20), handle)
         .await
