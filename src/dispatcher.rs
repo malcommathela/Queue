@@ -136,7 +136,8 @@ pub struct DispatcherConfig {
     pub completion_capacity: usize,
     pub commit: CommitConfig,
     /// Lane append batching policy (#14). Defaults to
-    /// `BatchPolicy::default()` (64 records / 1ms, adaptive).
+    /// `BatchPolicy::default()` (64 records / zero wait — a non-zero
+    /// collection wait is opt-in; see `docs/BENCHMARK.md` §1a.1).
     pub lane_batch: crate::batching::BatchPolicy,
     pub metrics: Option<Arc<crate::metrics::Metrics>>,
 }

@@ -146,18 +146,22 @@ async fn non_adaptive_waits_up_to_max_wait() {
 }
 
 /// Records arriving just before the deadline are included; collection still
-/// stops at the absolute deadline (never extended by arrivals).
+/// stops at the absolute deadline (never extended by arrivals). Margins are
+/// deliberately wide: under full-suite parallel load on this host the
+/// feeder's sleeps can drift by tens of ms, and this test's subject is the
+/// absolute-deadline property (also pinned by
+/// `expired_deadline_beats_ready_receive`), not scheduler precision.
 #[tokio::test]
 async fn arrivals_before_deadline_included_and_deadline_absolute() {
-    let policy = BatchPolicy::fixed(64, Duration::from_millis(150));
+    let policy = BatchPolicy::fixed(64, Duration::from_millis(400));
     let (tx, mut rx) = mpsc::channel::<u64>(64);
     let feeder = tokio::spawn(async move {
         tx.send(0).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        tx.send(1).await.unwrap(); // before deadline
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        tx.send(2).await.unwrap(); // before deadline (~120ms < 150ms)
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        tx.send(1).await.unwrap(); // well before deadline
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        tx.send(2).await.unwrap(); // well before deadline (~100ms << 400ms)
+        tokio::time::sleep(Duration::from_millis(600)).await;
         let _ = tx.send(3).await; // after deadline: must NOT be in batch 1
     });
     let first = rx.recv().await.unwrap();
@@ -166,10 +170,10 @@ async fn arrivals_before_deadline_included_and_deadline_absolute() {
     assert!(!closed);
     assert_eq!(batch, vec![0, 1, 2]);
     assert!(
-        elapsed >= Duration::from_millis(140) && elapsed < Duration::from_millis(320),
-        "absolute 150ms deadline violated: {elapsed:?}"
+        elapsed >= Duration::from_millis(380) && elapsed < Duration::from_millis(900),
+        "absolute 400ms deadline violated: {elapsed:?}"
     );
-    assert!(t0.elapsed() < Duration::from_millis(500));
+    assert!(t0.elapsed() < Duration::from_millis(1500));
     feeder.abort();
 }
 
@@ -447,7 +451,9 @@ async fn no_ack_before_required_syncs() {
     assert!(metrics.journal_sync_samples.load(Ordering::Relaxed) >= 1);
     // Polling pattern (see ack_pending_while_completion_channel_blocked):
     // acks only ever appeared after the metrics above recorded their syncs.
-    assert!(metrics.dedup_sync_samples.load(Ordering::Relaxed) >= 1);
+    // Unified journal (#15): the dedup mapping is durable via the single
+    // journal sync above, so the separate dedup sync must stay at zero.
+    assert_eq!(metrics.dedup_sync_samples.load(Ordering::Relaxed), 0);
     // Collect mean must be finite and (sparse adaptive) small vs 1ms bound*10.
     assert!(metrics.lane_collect_mean_us() < 50_000.0);
     drop(tx);
@@ -488,12 +494,14 @@ async fn expired_deadline_beats_ready_receive() {
 /// Finding 5 (strengthened ack ordering, metrics-ordered): the producer
 /// ACK must not resolve before the required syncs have been SAMPLED as
 /// complete. With max_batch=1/max_wait=0 every record traverses
-/// append -> lane sync -> completion -> journal sync -> dedup sync -> ack
-/// serially, so at the moment each ACK resolves, the lane_sync and
-/// journal_sync sample counters must already include that record's sync.
-/// If ack were moved before either sync, the counter check right after
-/// receiving the ack would observe a count lagging the ack number.
-/// Polling is done by reference so the oneshot is never consumed early.
+/// append -> lane sync -> completion -> journal sync -> ack serially
+/// (unified journal, #15: the dedup mapping rides the journal sync, so
+/// there is no separate dedup sync to order against), so at the moment
+/// each ACK resolves, the lane_sync and journal_sync sample counters must
+/// already include that record's sync. If ack were moved before either
+/// sync, the counter check right after receiving the ack would observe a
+/// count lagging the ack number. Polling is done by reference so the
+/// oneshot is never consumed early.
 #[tokio::test]
 async fn ack_waits_for_required_syncs_metrics_order() {
     let root = temp_root("ack-metrics-order");
@@ -547,10 +555,11 @@ async fn ack_waits_for_required_syncs_metrics_order() {
             "ack {i} resolved before journal sync sampled ({journal} < {})",
             i + 1
         );
-        assert!(
-            dedup > i,
-            "ack {i} resolved before dedup sync sampled ({dedup} < {})",
-            i + 1
+        // Unified journal (#15): no separate dedup sync exists on the ack
+        // path; dedup durability is covered by the journal_sync check above.
+        assert_eq!(
+            dedup, 0,
+            "ack {i}: separate dedup sync must not exist on the unified path"
         );
     }
     drop(tx);

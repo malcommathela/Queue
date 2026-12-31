@@ -174,7 +174,9 @@ fn dispatcher_config(root: PathBuf, metrics: Option<Arc<Metrics>>) -> Dispatcher
         commit: CommitConfig {
             max_batch: 8,
             max_wait: Duration::from_millis(1),
+            adaptive: false,
         },
+        lane_batch: chronos_mq::batching::BatchPolicy::default(),
         metrics,
     }
 }
