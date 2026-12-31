@@ -41,9 +41,10 @@ fn warmup() -> u64 {
         .and_then(|v| v.parse().ok())
         .unwrap_or(200)
 }
-/// Issue #14 sweep knobs. Defaults reproduce the Phase 2 baseline exactly
-/// (commit 64/1ms fixed semantics lane 64/1ms) except bench-default lanes
-/// are adaptive-true only when BENCH_ADAPTIVE=1; see docs/BENCHMARK.md §1a.
+/// Issue #14 sweep knobs. Defaults reproduce the Phase 2 baseline exactly:
+/// commit 64/1ms fixed, lane 64/**0ms** (pre-#14 lanes drained via
+/// `try_recv` with no collection wait). Adaptive arms set BENCH_ADAPTIVE=1
+/// (and may raise BENCH_LANE_WAIT_MS explicitly); see docs/BENCHMARK.md §1a.
 fn bench_batch() -> (usize, Duration, bool) {
     let max_batch = std::env::var("BENCH_COMMIT_BATCH")
         .ok()
@@ -66,7 +67,7 @@ fn bench_lane() -> chronos_mq::batching::BatchPolicy {
     let wait_ms: u64 = std::env::var("BENCH_LANE_WAIT_MS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(1);
+        .unwrap_or(0);
     let adaptive = std::env::var("BENCH_ADAPTIVE")
         .map(|v| v == "1")
         .unwrap_or(false);

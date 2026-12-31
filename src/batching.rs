@@ -36,12 +36,14 @@ pub struct BatchPolicy {
 }
 
 impl Default for BatchPolicy {
-    /// 64 records / 1ms, adaptive — the Issue #14 successor to the old
-    /// hardcoded 64-record `try_recv` lane policy.
+    /// 64 records / **zero wait**, adaptive-ready — preserves the pre-#14
+    /// lane behaviour (`try_recv` drain, no artificial collection wait).
+    /// A non-zero `max_wait` is opt-in: waiting for coalescing trades ack
+    /// latency for batch size and must not be the silent default.
     fn default() -> Self {
         Self {
             max_batch: 64,
-            max_wait: Duration::from_millis(1),
+            max_wait: Duration::ZERO,
             adaptive: true,
         }
     }
@@ -82,8 +84,9 @@ impl BatchPolicy {
 /// beyond `last_batch_size`):
 /// - Non-adaptive: always `max_wait`.
 /// - Queue already has items waiting (`queued > 0`): the batch will fill
-///   quickly from the backlog, so waiting the full `max_wait` costs no tail
-///   latency — return `max_wait`.
+///   quickly from the backlog. NOTE: this still waits the full `max_wait`
+///   for *additional* arrivals after the backlog drains, so it can add ack
+///   latency to the first record of the batch — it is not free.
 /// - Queue empty and the previous batch coalesced (`last_batch_size > 1`):
 ///   arrivals are demonstrably bursty, so wait — but only half the maximum.
 /// - Queue empty and the previous batch was a singleton (or this is the
@@ -145,6 +148,7 @@ pub async fn collect_batch<T>(
             return (items, false, started.elapsed());
         }
         tokio::select! {
+            biased;
             _ = tokio::time::sleep_until(deadline) => return (items, false, started.elapsed()),
             next = rx.recv() => match next {
                 Some(item) => items.push(item),
