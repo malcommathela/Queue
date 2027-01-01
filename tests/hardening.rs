@@ -1,12 +1,12 @@
 //! Phase 4 / Issue #6 hardening tests: connection limits, idle timeouts,
 //! metrics, deterministic parser fuzzing, corruption fuzzing, concurrent
 //! stress with a tiny (slow-consumption) window, and shutdown mid-workload.
-use chronos_mq::commit::{CommitConfig, DurableVisibility};
-use chronos_mq::dispatcher::{spawn_dispatcher_with_acks, DispatcherConfig};
-use chronos_mq::frame::{encode_frame, read_frame, FrameLimits, RawMessage};
-use chronos_mq::metrics::Metrics;
-use chronos_mq::server::{run_server_with_config, ServerConfig};
-use chronos_mq::storage::{crc32, LogOffset, LogReader, PartitionId, SegmentConfig, SegmentedLog};
+use qune::commit::{CommitConfig, DurableVisibility};
+use qune::dispatcher::{spawn_dispatcher_with_acks, DispatcherConfig};
+use qune::frame::{encode_frame, read_frame, FrameLimits, RawMessage};
+use qune::metrics::Metrics;
+use qune::server::{run_server_with_config, ServerConfig};
+use qune::storage::{crc32, LogOffset, LogReader, PartitionId, SegmentConfig, SegmentedLog};
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,10 +20,8 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn temp_root(name: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let root = std::env::temp_dir().join(format!(
-        "chronos-hardening-{name}-{}-{n}",
-        std::process::id()
-    ));
+    let root =
+        std::env::temp_dir().join(format!("qune-hardening-{name}-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     root
@@ -189,8 +187,8 @@ async fn metrics_track_admission_retirement_and_render_prometheus() {
     assert!(snap.journal_batches >= 1);
     assert_eq!(visibility.watermark(), Some(19));
     let text = metrics.prometheus();
-    assert!(text.contains("chronos_records_retired_total 20"), "{text}");
-    assert!(text.contains("# TYPE chronos_lag_records gauge"));
+    assert!(text.contains("qune_records_retired_total 20"), "{text}");
+    assert!(text.contains("# TYPE qune_lag_records gauge"));
 }
 
 // ---------------- deterministic fuzz: frame parser ----------------
@@ -252,7 +250,7 @@ async fn corrupted_segment_yields_only_a_valid_prefix_or_a_hard_error() {
         .join(PartitionId(0).dir_name())
         .join("00000000000000000000.seg");
     let original = std::fs::read(&seg).unwrap();
-    assert_eq!(crc32(b"chronos"), crc32(b"chronos")); // sanity, keeps import used in all cfgs
+    assert_eq!(crc32(b"qune"), crc32(b"qune")); // sanity, keeps import used in all cfgs
 
     let mut rng = Lcg(0xdead_beef_cafe_f00d);
     for trial in 0..300 {

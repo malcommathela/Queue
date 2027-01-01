@@ -6,13 +6,13 @@
 //! failure must mark the shared health flag failed (which is what stops
 //! admission in `main`) and must never produce a success ack afterwards.
 
-use chronos_mq::commit::{CommitConfig, DurableVisibility, IngressAck, IngressMessage};
-use chronos_mq::dispatcher::{
+use qune::commit::{CommitConfig, DurableVisibility, IngressAck, IngressMessage};
+use qune::dispatcher::{
     collect_commit_batch_for_test, spawn_dispatcher_v2_supervised, DispatcherConfig, PipelineHealth,
 };
-use chronos_mq::metrics::Metrics;
-use chronos_mq::reorder::{Completion, CompletionEvent};
-use chronos_mq::storage::{PartitionId, SegmentConfig};
+use qune::metrics::Metrics;
+use qune::reorder::{Completion, CompletionEvent};
+use qune::storage::{PartitionId, SegmentConfig};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -23,10 +23,8 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn temp_root(name: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let root = std::env::temp_dir().join(format!(
-        "chronos-deadline-{name}-{}-{n}",
-        std::process::id()
-    ));
+    let root =
+        std::env::temp_dir().join(format!("qune-deadline-{name}-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     root
@@ -38,7 +36,7 @@ fn event(sequence: u64) -> CompletionEvent {
         generation: 0,
         completion: Completion {
             partition: PartitionId(0),
-            visible_end: chronos_mq::storage::LogOffset(sequence + 1),
+            visible_end: qune::storage::LogOffset(sequence + 1),
         },
         producer: None,
         resp: None,
@@ -193,7 +191,7 @@ async fn injected_storage_failure_marks_unhealthy_and_no_success_ack() {
         reorder_capacity: 4,
         completion_capacity: 4,
         commit: CommitConfig::default(),
-        lane_batch: chronos_mq::batching::BatchPolicy::default(),
+        lane_batch: qune::batching::BatchPolicy::default(),
         metrics: Some(metrics.clone()),
     };
     let handle = spawn_dispatcher_v2_supervised(
@@ -248,7 +246,7 @@ async fn healthy_pipeline_does_not_mark_failed() {
         reorder_capacity: 8,
         completion_capacity: 4,
         commit: CommitConfig::default(),
-        lane_batch: chronos_mq::batching::BatchPolicy::default(),
+        lane_batch: qune::batching::BatchPolicy::default(),
         metrics: None,
     };
     let handle = spawn_dispatcher_v2_supervised(

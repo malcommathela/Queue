@@ -6,15 +6,15 @@
 //! retry after restart resolving from the journal alone, and legacy
 //! dedup-file fallback for pre-#15 data.
 
-use chronos_mq::commit::{
+use qune::commit::{
     encode_entry, CommitConfig, CommitJournal, DurableVisibility, IngressAck, IngressMessage,
     JournalEntry, ENTRY_BYTES, ENTRY_BYTES_V2, JOURNAL_FILE_NAME, JOURNAL_VERSION,
     JOURNAL_VERSION_V2,
 };
-use chronos_mq::dispatcher::{spawn_dispatcher_v2_supervised, DispatcherConfig, PipelineHealth};
-use chronos_mq::metrics::Metrics;
-use chronos_mq::netproto::{DedupStore, DedupVerdict};
-use chronos_mq::storage::{LogOffset, PartitionId, SegmentConfig};
+use qune::dispatcher::{spawn_dispatcher_v2_supervised, DispatcherConfig, PipelineHealth};
+use qune::metrics::Metrics;
+use qune::netproto::{DedupStore, DedupVerdict};
+use qune::storage::{LogOffset, PartitionId, SegmentConfig};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -26,8 +26,7 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn temp_root(name: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let root =
-        std::env::temp_dir().join(format!("chronos-unified-{name}-{}-{n}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("qune-unified-{name}-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     root
@@ -176,7 +175,7 @@ fn dispatcher_config(root: PathBuf, metrics: Option<Arc<Metrics>>) -> Dispatcher
             max_wait: Duration::from_millis(1),
             adaptive: false,
         },
-        lane_batch: chronos_mq::batching::BatchPolicy::default(),
+        lane_batch: qune::batching::BatchPolicy::default(),
         metrics,
     }
 }
@@ -422,7 +421,7 @@ async fn v2_unknown_flag_bits_rejected() {
         let mut crc_data = Vec::with_capacity(e.len() - 9);
         crc_data.push(e[4]);
         crc_data.extend_from_slice(&e[9..]);
-        let crc = chronos_mq::storage::crc32(&crc_data);
+        let crc = qune::storage::crc32(&crc_data);
         e[5..9].copy_from_slice(&crc.to_be_bytes());
         std::fs::write(&path, &e).unwrap();
         assert!(

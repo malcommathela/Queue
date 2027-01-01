@@ -1,4 +1,4 @@
-use chronos_mq::frame::{
+use qune::frame::{
     encode_frame, encode_frame_with_limits, read_frame, FrameError, FrameLimits, RawMessage,
 };
 use std::io;

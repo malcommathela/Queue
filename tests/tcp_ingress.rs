@@ -1,8 +1,8 @@
-use chronos_mq::commit::{CommitConfig, DurableVisibility};
-use chronos_mq::dispatcher::{spawn_dispatcher, DispatchError, DispatcherConfig, LaneOutcome};
-use chronos_mq::frame::{encode_frame, encode_frame_with_limits, FrameLimits, RawMessage};
-use chronos_mq::server::run_server;
-use chronos_mq::storage::{LogOffset, LogReader, SegmentConfig, StoredRecord};
+use qune::commit::{CommitConfig, DurableVisibility};
+use qune::dispatcher::{spawn_dispatcher, DispatchError, DispatcherConfig, LaneOutcome};
+use qune::frame::{encode_frame, encode_frame_with_limits, FrameLimits, RawMessage};
+use qune::server::run_server;
+use qune::storage::{LogOffset, LogReader, SegmentConfig, StoredRecord};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -45,8 +45,7 @@ static PIPELINE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn pipeline_temp_root() -> PathBuf {
     let n = PIPELINE_COUNTER.fetch_add(1, Ordering::SeqCst);
-    let root =
-        std::env::temp_dir().join(format!("chronos-tcp-pipeline-{}-{n}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("qune-tcp-pipeline-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     root
@@ -345,7 +344,7 @@ async fn concurrent_clients_preserve_per_key_order_and_contiguous_sequences() {
             reorder_capacity: 64,
             completion_capacity: 64,
             commit: CommitConfig::default(),
-            lane_batch: chronos_mq::batching::BatchPolicy::default(),
+            lane_batch: qune::batching::BatchPolicy::default(),
             metrics: None,
         },
         FrameLimits::default(),

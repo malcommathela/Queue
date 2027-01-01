@@ -1,5 +1,5 @@
-use chronos_mq::commit::{encode_entry, CommitJournal, JournalEntry, ENTRY_BYTES};
-use chronos_mq::storage::{LogOffset, PartitionId, StorageError};
+use qune::commit::{encode_entry, CommitJournal, JournalEntry, ENTRY_BYTES};
+use qune::storage::{LogOffset, PartitionId, StorageError};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::io::AsyncWriteExt;
@@ -8,8 +8,7 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn temp_root(name: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let root =
-        std::env::temp_dir().join(format!("chronos-commit-{name}-{}-{n}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("qune-commit-{name}-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     root

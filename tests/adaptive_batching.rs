@@ -5,11 +5,11 @@
 //! tests run the real supervised v2 dispatcher and assert durable-ack
 //! semantics, ordering, backpressure, skew handling, and shutdown behaviour.
 
-use chronos_mq::batching::{collect_batch, BatchPolicy, MAX_BATCH_SIZE, MAX_BATCH_WAIT};
-use chronos_mq::commit::{CommitConfig, DurableVisibility, IngressAck, IngressMessage};
-use chronos_mq::dispatcher::{spawn_dispatcher_v2_supervised, DispatcherConfig, PipelineHealth};
-use chronos_mq::metrics::Metrics;
-use chronos_mq::storage::SegmentConfig;
+use qune::batching::{collect_batch, BatchPolicy, MAX_BATCH_SIZE, MAX_BATCH_WAIT};
+use qune::commit::{CommitConfig, DurableVisibility, IngressAck, IngressMessage};
+use qune::dispatcher::{spawn_dispatcher_v2_supervised, DispatcherConfig, PipelineHealth};
+use qune::metrics::Metrics;
+use qune::storage::SegmentConfig;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -20,10 +20,8 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn temp_root(name: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let root = std::env::temp_dir().join(format!(
-        "chronos-adaptive-{name}-{}-{n}",
-        std::process::id()
-    ));
+    let root =
+        std::env::temp_dir().join(format!("qune-adaptive-{name}-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     root

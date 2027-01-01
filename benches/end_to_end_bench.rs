@@ -8,10 +8,10 @@
 //! Uses a temp dir; durable syncs included.
 //!
 //! Run: cargo bench --bench end_to_end_bench
-use chronos_mq::commit::{Ack, CommitConfig, DurableVisibility};
-use chronos_mq::dispatcher::{spawn_dispatcher_with_acks, DispatcherConfig};
-use chronos_mq::frame::encode_frame;
 use criterion::{black_box, Criterion};
+use qune::commit::{Ack, CommitConfig, DurableVisibility};
+use qune::dispatcher::{spawn_dispatcher_with_acks, DispatcherConfig};
+use qune::frame::encode_frame;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
@@ -30,7 +30,7 @@ fn percentile(sorted: &mut [Duration], p: f64) -> Duration {
 }
 
 async fn run_once() -> (Duration, Vec<Duration>) {
-    let root = std::env::temp_dir().join(format!("chronos-bench-e2e-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("qune-bench-e2e-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
 
@@ -57,10 +57,10 @@ async fn run_once() -> (Duration, Vec<Duration>) {
         while let Ok((stream, _)) = listener.accept().await {
             let tx = ingress_tx.clone();
             tokio::spawn(async move {
-                let _ = chronos_mq::server::handle_connection(
+                let _ = qune::server::handle_connection(
                     stream,
                     tx,
-                    chronos_mq::frame::FrameLimits::default(),
+                    qune::frame::FrameLimits::default(),
                     tokio::sync::watch::channel(false).1,
                 )
                 .await;

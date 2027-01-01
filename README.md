@@ -1,4 +1,4 @@
-# chronos-mq
+# Qune
 
 A high-throughput, open-source message broker engine in Rust, exploring CPU-inspired superscalar pipelining and out-of-order execution.
 
@@ -18,7 +18,7 @@ The networking layer may use Tokio for connection management. The execution pipe
 
 Milestones 1–2 (Issues #1–#2) are implemented: a Tokio TCP ingress server with the protocol below feeding a single dispatcher that assigns global sequence IDs and routes by key hash to bounded lane queues. Each lane worker owns an append-only segmented log (versioned big-endian records with CRC32, size/age rotation, torn-tail recovery) and publishes appended offsets to a visibility watermark. Consumer groups read per partition behind that watermark with at-least-once delivery and independently persisted offsets. See [docs/STORAGE.md](docs/STORAGE.md) for formats and semantics, and [docs/ROADMAP.md](docs/ROADMAP.md) for later milestones.
 
-Run the broker with `cargo run -- 127.0.0.1:7878 data` (address and data directory optional; `CHRONOS_MAX_CONNECTIONS` and `CHRONOS_IDLE_TIMEOUT_SECS` bound connections). Records retire through a bounded reorder buffer and a durable commit journal: a record becomes visible only after its lane segment and the journal entry are synced in global sequence order (see [docs/DURABILITY.md](docs/DURABILITY.md)). Protocol v2 over TCP adds durable producer acks with producer-identity dedup (a retry after an ambiguous disconnect resolves to the original global sequence) plus a consumer fetch/commit protocol; protocol v1 frames remain accepted fire-and-forget on the same listener. Phase 4 hardening (connection limits/idle timeouts, metrics, structured tracing, deterministic fuzz/stress tests, end-to-end benchmarks) is in [docs/HARDENING.md](docs/HARDENING.md); try `cargo run --example producer` and `cargo run --example consumer`.
+Run the broker with `cargo run -- 127.0.0.1:7878 data` (address and data directory optional; `QUNE_MAX_CONNECTIONS` and `QUNE_IDLE_TIMEOUT_SECS` bound connections). Records retire through a bounded reorder buffer and a durable commit journal: a record becomes visible only after its lane segment and the journal entry are synced in global sequence order (see [docs/DURABILITY.md](docs/DURABILITY.md)). Protocol v2 over TCP adds durable producer acks with producer-identity dedup (a retry after an ambiguous disconnect resolves to the original global sequence) plus a consumer fetch/commit protocol; protocol v1 frames remain accepted fire-and-forget on the same listener. Phase 4 hardening (connection limits/idle timeouts, metrics, structured tracing, deterministic fuzz/stress tests, end-to-end benchmarks) is in [docs/HARDENING.md](docs/HARDENING.md); try `cargo run --example producer` and `cargo run --example consumer`.
 
 ## Protocol v1
 

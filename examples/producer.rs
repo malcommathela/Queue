@@ -7,9 +7,7 @@
 //! synced to disk (see docs/DURABILITY.md) — resending the same
 //! (producer, seq) after a restart prints a "duplicate" ack with the
 //! original global sequence instead of storing twice.
-use chronos_mq::netproto::{
-    encode_produce, read_v2_frame, ACK_COMMITTED, ACK_DUPLICATE, OP_PRODUCE_ACK,
-};
+use qune::netproto::{encode_produce, read_v2_frame, ACK_COMMITTED, ACK_DUPLICATE, OP_PRODUCE_ACK};
 use std::env;
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -21,11 +19,13 @@ async fn main() -> std::io::Result<()> {
     let key = args.get(2).map(String::as_str).unwrap_or("demo");
     let value = args.get(3).map(String::as_str).unwrap_or("hello");
     let count: u64 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(1);
-    let producer_id: u16 = std::env::var("CHRONOS_PRODUCER_ID")
+    let producer_id: u16 = std::env::var("QUNE_PRODUCER_ID")
+        .or_else(|_| std::env::var("CHRONOS_PRODUCER_ID"))
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(1);
-    let start_seq: u64 = std::env::var("CHRONOS_PRODUCER_SEQ_START")
+    let start_seq: u64 = std::env::var("QUNE_PRODUCER_SEQ_START")
+        .or_else(|_| std::env::var("CHRONOS_PRODUCER_SEQ_START"))
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);

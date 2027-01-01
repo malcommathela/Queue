@@ -2,20 +2,20 @@
 //! producer acks only after durable commit, producer dedup, consumer fetch
 //! (explicit replay + committed group offsets), broker restart persistence,
 //! per-key ordering, and a tiny-window backpressure run.
-use chronos_mq::commit::{CommitConfig, DurableVisibility, IngressMessage};
-use chronos_mq::consumer::VisibilityBoundary;
-use chronos_mq::consumer_coordinator::{ConsumerConfig, ConsumerCoordinator, SystemClock};
-use chronos_mq::dispatcher::{lane_for_key, spawn_dispatcher_v2, DispatcherConfig};
-use chronos_mq::frame::RawMessage;
-use chronos_mq::netproto::{
+use qune::commit::{CommitConfig, DurableVisibility, IngressMessage};
+use qune::consumer::VisibilityBoundary;
+use qune::consumer_coordinator::{ConsumerConfig, ConsumerCoordinator, SystemClock};
+use qune::dispatcher::{lane_for_key, spawn_dispatcher_v2, DispatcherConfig};
+use qune::frame::RawMessage;
+use qune::netproto::{
     encode_commit_offset, encode_delivery_ack, encode_delivery_nack, encode_fetch,
     encode_join_group, encode_produce, encode_reliable_fetch, read_v2_frame, ACK_COMMITTED,
     ACK_DUPLICATE, ACK_ERROR, ACK_OUT_OF_ORDER, DELIVERY_INVALID, DELIVERY_OK,
     DELIVERY_STALE_SESSION, OP_COMMIT_ACK, OP_DELIVERY_ACK_RESPONSE, OP_DELIVERY_NACK_RESPONSE,
     OP_FETCH_RESPONSE, OP_JOIN_ACK, OP_PRODUCE_ACK, OP_RELIABLE_FETCH, OP_RELIABLE_FETCH_RESPONSE,
 };
-use chronos_mq::server::{run_server_with_config, ServerConfig, V2Broker};
-use chronos_mq::storage::{LogOffset, PartitionId, SegmentConfig};
+use qune::server::{run_server_with_config, ServerConfig, V2Broker};
+use qune::storage::{LogOffset, PartitionId, SegmentConfig};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -28,7 +28,7 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn temp_root(name: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let root = std::env::temp_dir().join(format!("chronos-e2e-{name}-{}-{n}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("qune-e2e-{name}-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     root
@@ -57,7 +57,7 @@ struct Broker {
     shutdown: watch::Sender<bool>,
     server_handle: tokio::task::JoinHandle<std::io::Result<()>>,
     dispatcher_handle: tokio::task::JoinHandle<
-        Result<Vec<chronos_mq::dispatcher::LaneOutcome>, chronos_mq::dispatcher::DispatchError>,
+        Result<Vec<qune::dispatcher::LaneOutcome>, qune::dispatcher::DispatchError>,
     >,
     visibility: Arc<DurableVisibility>,
 }

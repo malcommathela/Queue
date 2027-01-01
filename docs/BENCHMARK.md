@@ -253,7 +253,7 @@ Read honestly:
 - Do not compare the c1–c16 rows against pipelined brokers: a broker
   benchmarked with 100 in-flight publishes per connection is measuring a
   different client shape. Section 2 below is the pipelined comparison,
-  and it is explicitly legacy-v1 for chronos-mq.
+  and it is explicitly legacy-v1 for qune.
 
 ### 1b. Issue #15 (unified commit+dedup journal) — before/after
 
@@ -309,7 +309,7 @@ no producer identity, no dedup persistence). It is kept only as a
 clearly-labelled comparison baseline. **Never cite it as production-v2
 throughput.**
 
-# Benchmark: chronos-mq vs NATS JetStream (legacy v1)
+# Benchmark: qune vs NATS JetStream (legacy v1)
 
 Measured 2026-12-30 on the development machine (Windows, local SSD, release
 builds, same host back-to-back). Both brokers are configured for the same
@@ -323,23 +323,23 @@ disk** — with matched workload shape:
 ## Results
 
 Measured in two sessions (background load on this host varies; treat any
-single session's absolute NATS figures as ±3× noisy, chronos-mq's much less so):
+single session's absolute NATS figures as ±3× noisy, qune's much less so):
 
-| Metric | chronos-mq (per-record lane sync) | chronos-mq (batched lane syncs) | NATS JetStream (file storage) |
+| Metric | qune (per-record lane sync) | qune (batched lane syncs) | NATS JetStream (file storage) |
 |---|---:|---:|---:|
 | Throughput | ~3,200 rec/s | **~6,100 rec/s** | ~27,000–92,000 rec/s |
 | p50 produce→ack | ~10–13 ms | ~7–10 ms | ~1.0–2.9 ms |
 | p95 | ~31 ms | ~14–28 ms | ~1.2–5.3 ms |
 | p99 | ~38–46 ms | ~21–38 ms | ~1.5–12 ms |
 
-chronos-mq figures: `cargo bench --bench end_to_end_bench` (12 iterations,
+qune figures: `cargo bench --bench end_to_end_bench` (12 iterations,
 2,000 records each, in-process TCP + `spawn_dispatcher_with_acks`).
 NATS figures: `examples/nats_bench.rs` against `nats-server` v2.10.22 with
 JetStream file storage; the publish ack (`PublishAckFuture`) resolves only
 after the message is stored and fsynced.
 
 ```sh
-# chronos-mq
+# Qune
 cargo bench --bench end_to_end_bench
 
 # NATS JetStream (standalone binary, no Docker needed)
@@ -349,7 +349,7 @@ cargo run --release --example nats_bench -- --create-stream
 
 ## Why the gap — it's sync count, not CPU
 
-chronos-mq performs **three durable syncs per record group** before acking:
+qune performs **three durable syncs per record group** before acking:
 
 1. per-record `sync_all` on the lane segment (each lane worker syncs before
    signalling completion),
@@ -362,7 +362,7 @@ instead appends to one file with a single fsync per ack (and can batch
 concurrently arriving publishes into one sync), so its ack latency tracks one
 flush.
 
-The workload above is deliberately fsync-bound for chronos-mq (wave-of-100
+The workload above is deliberately fsync-bound for qune (wave-of-100
 pipelining keeps at most ~100 records in flight, but each lane still syncs
 per record). CPU costs (framing, hashing, CRC, channel hops) are not the
 bottleneck at this scale — both brokers are orders of magnitude faster in
@@ -380,7 +380,7 @@ complete → journal sync → dedup sync → ack — just amortized. Result abov
 ~3,200 → ~6,100 rec/s (≈1.9×), p95 ~31 ms → ~15–19 ms typical. The full
 90-test suite passes unchanged, including the restart/dedup e2e tests.
 
-Remaining gap vs JetStream (~5–15× in the same session): chronos-mq still
+Remaining gap vs JetStream (~5–15× in the same session): qune still
 pays **three flushes per batch** (lane segment + commit journal + dedup
 journal on the v2 path) and serializes retirements through a single
 coordinator, while JetStream pays one flush per ack batch on one file.
@@ -394,10 +394,10 @@ flush is not in these numbers.
 
 - Single machine, single producer, local NVMe/Windows flush semantics;
   numbers will differ on Linux/ext4 or with different storage queues.
-- NATS run used a real `nats-server` process over TCP; chronos-mq's bench
+- NATS run used a real `nats-server` process over TCP; qune's bench
   runs the server in-process. The network hop is not the differentiator at
   these latencies (both are loopback).
 - JetStream was run with default file-store settings (fsync per publish ack,
-  single replica). chronos-mq also single-node. Neither measures replication.
+  single replica). qune also single-node. Neither measures replication.
 - Do not compare against either broker's non-durable mode (fire-and-forget
   publish / v1 frames) — that changes the contract, not just the speed.

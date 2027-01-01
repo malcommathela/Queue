@@ -1,8 +1,8 @@
-use chronos_mq::consumer::{load_committed, GroupId, GroupReader, InMemoryVisibility};
-use chronos_mq::consumer_coordinator::{
+use qune::consumer::{load_committed, GroupId, GroupReader, InMemoryVisibility};
+use qune::consumer_coordinator::{
     ConsumerConfig, ConsumerCoordinator, CoordinatorError, ManualClock,
 };
-use chronos_mq::storage::{LogOffset, PartitionId, SegmentConfig, SegmentedLog, StorageError};
+use qune::storage::{LogOffset, PartitionId, SegmentConfig, SegmentedLog, StorageError};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -12,7 +12,7 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 fn temp_root(name: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
     let root = std::env::temp_dir().join(format!(
-        "chronos-coordinator-{name}-{}-{n}",
+        "qune-coordinator-{name}-{}-{n}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&root);
@@ -976,9 +976,9 @@ fn retry_delay_is_bounded_and_grows() {
         max_retry_delay_ms: 350,
         ..consumer_config()
     };
-    let first = chronos_mq::consumer_coordinator::retry_delay_ms(&config, 1, 7, 0);
-    let third = chronos_mq::consumer_coordinator::retry_delay_ms(&config, 3, 7, 0);
-    let tenth = chronos_mq::consumer_coordinator::retry_delay_ms(&config, 10, 7, 0);
+    let first = qune::consumer_coordinator::retry_delay_ms(&config, 1, 7, 0);
+    let third = qune::consumer_coordinator::retry_delay_ms(&config, 3, 7, 0);
+    let tenth = qune::consumer_coordinator::retry_delay_ms(&config, 10, 7, 0);
     assert!((100..=125).contains(&first));
     assert!(third > first);
     assert!(tenth <= 350);

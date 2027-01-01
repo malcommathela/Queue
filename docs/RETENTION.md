@@ -11,14 +11,16 @@ environment:
 
 | Variable | Meaning | Default |
 | -------- | ------- | ------- |
-| `CHRONOS_RETENTION_MAX_BYTES_PER_PARTITION` | Total retained segment bytes per partition | unset (no limit) |
-| `CHRONOS_RETENTION_MAX_AGE_SECS` | Age of a sealed segment (from creation) after which it becomes deletable | unset |
-| `CHRONOS_RETENTION_MAX_SEALED_SEGMENTS` | Maximum number of sealed segments kept per partition | unset |
-| `CHRONOS_RETENTION_GROUP_EXPIRY_SECS` | Inactivity after which a reliable consumer group stops pinning segments | unset (never expires) |
-| `CHRONOS_RETENTION_INTERVAL_SECS` | Retention task interval | 300 |
+| `QUNE_RETENTION_MAX_BYTES_PER_PARTITION` | Total retained segment bytes per partition | unset (no limit) |
+| `QUNE_RETENTION_MAX_AGE_SECS` | Age of a sealed segment (from creation) after which it becomes deletable | unset |
+| `QUNE_RETENTION_MAX_SEALED_SEGMENTS` | Maximum number of sealed segments kept per partition | unset |
+| `QUNE_RETENTION_GROUP_EXPIRY_SECS` | Inactivity after which a reliable consumer group stops pinning segments | unset (never expires) |
+| `QUNE_RETENTION_INTERVAL_SECS` | Retention task interval | 300 |
 
 Validation at startup: a set age or group expiry must be non-zero; invalid
-values fail startup instead of being silently ignored.
+values fail startup instead of being silently ignored. The legacy
+`CHRONOS_`-prefixed spellings of every `QUNE_` variable are still accepted
+as aliases by the binary.
 
 ### Policy precedence
 
@@ -49,7 +51,7 @@ Before deletion, retention computes the minimum committed offset across:
 - legacy groups from `list_legacy_committed` offset files.
 
 An active reliable session always pins. An inactive reliable group pins
-until `CHRONOS_RETENTION_GROUP_EXPIRY_SECS` has elapsed since its last
+until `QUNE_RETENTION_GROUP_EXPIRY_SECS` has elapsed since its last
 activity (join/fetch/ACK/NACK); after that it no longer blocks deletion.
 Legacy groups have no activity timestamps and always pin. If no group
 pins a partition, only the durability gate applies.
@@ -133,15 +135,15 @@ back the intent and keeps the segment — safe, and a later run retries.
 Updated only by retention runs (never by scraping), exposed in snapshots
 and Prometheus output:
 
-- `chronos_storage_bytes`, `chronos_retained_bytes`,
-  `chronos_retained_segments`, `chronos_oldest_retained_offset`,
-  `chronos_newest_durable_offset` — gauges from the last completed run
+- `qune_storage_bytes`, `qune_retained_bytes`,
+  `qune_retained_segments`, `qune_oldest_retained_offset`,
+  `qune_newest_durable_offset` — gauges from the last completed run
   across partitions;
-- `chronos_retention_runs_total`, `chronos_retention_failures_total`,
-  `chronos_segments_deleted_total`, `chronos_bytes_reclaimed_total`,
-  `chronos_segments_blocked_by_consumer_total`,
-  `chronos_segments_blocked_by_durability_total`,
-  `chronos_segments_blocked_by_policy_total` — counters.
+- `qune_retention_runs_total`, `qune_retention_failures_total`,
+  `qune_segments_deleted_total`, `qune_bytes_reclaimed_total`,
+  `qune_segments_blocked_by_consumer_total`,
+  `qune_segments_blocked_by_durability_total`,
+  `qune_segments_blocked_by_policy_total` — counters.
 
 ## Boundaries: dedup and DLQ
 

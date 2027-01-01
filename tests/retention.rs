@@ -1,9 +1,7 @@
-use chronos_mq::consumer::{list_legacy_committed, persist_committed, GroupId, InMemoryVisibility};
-use chronos_mq::consumer_coordinator::{Clock, ConsumerConfig, ConsumerCoordinator, ManualClock};
-use chronos_mq::retention::{
-    enforce_retention, ConsumerPinInput, RetentionFaults, RetentionPolicy,
-};
-use chronos_mq::storage::{
+use qune::consumer::{list_legacy_committed, persist_committed, GroupId, InMemoryVisibility};
+use qune::consumer_coordinator::{Clock, ConsumerConfig, ConsumerCoordinator, ManualClock};
+use qune::retention::{enforce_retention, ConsumerPinInput, RetentionFaults, RetentionPolicy};
+use qune::storage::{
     load_retention_manifest, persist_retention_manifest, recover_next_sequence, LogOffset,
     LogReader, PartitionId, PendingDelete, RetentionManifest, SegmentConfig, SegmentedLog,
     StorageError,
@@ -17,10 +15,8 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn temp_root(name: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let root = std::env::temp_dir().join(format!(
-        "chronos-retention-{name}-{}-{n}",
-        std::process::id()
-    ));
+    let root =
+        std::env::temp_dir().join(format!("qune-retention-{name}-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     root
@@ -60,7 +56,7 @@ async fn enforce(
     policy: RetentionPolicy,
     visible_end: LogOffset,
     pins: &[ConsumerPinInput],
-) -> Result<chronos_mq::retention::RetentionReport, StorageError> {
+) -> Result<qune::retention::RetentionReport, StorageError> {
     enforce_retention(
         root,
         partition,
@@ -727,9 +723,7 @@ async fn coordinator_pins_and_expired_offset_error() {
         .await
         .unwrap_err();
     match error {
-        chronos_mq::consumer_coordinator::CoordinatorError::OffsetExpired {
-            offset, start, ..
-        } => {
+        qune::consumer_coordinator::CoordinatorError::OffsetExpired { offset, start, .. } => {
             assert_eq!(offset, LogOffset::ZERO);
             assert!(start.0 > 0);
         }

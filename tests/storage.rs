@@ -1,4 +1,4 @@
-use chronos_mq::storage::{
+use qune::storage::{
     crc32, encode_record, LogOffset, LogReader, PartitionId, SegmentConfig, SegmentedLog,
     StorageError,
 };
@@ -11,8 +11,7 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn temp_root(name: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let root =
-        std::env::temp_dir().join(format!("chronos-storage-{name}-{}-{n}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("qune-storage-{name}-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     root

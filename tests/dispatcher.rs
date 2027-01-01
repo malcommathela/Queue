@@ -1,12 +1,10 @@
-use chronos_mq::commit::{CommitConfig, DurableVisibility, JournalEntry, ENTRY_BYTES};
-use chronos_mq::consumer::{GroupId, GroupReader, VisibilityBoundary};
-use chronos_mq::dispatcher::{
+use qune::commit::{CommitConfig, DurableVisibility, JournalEntry, ENTRY_BYTES};
+use qune::consumer::{GroupId, GroupReader, VisibilityBoundary};
+use qune::dispatcher::{
     lane_for_key, spawn_dispatcher, spawn_dispatcher_with_acks, DispatcherConfig,
 };
-use chronos_mq::frame::RawMessage;
-use chronos_mq::storage::{
-    LogOffset, LogReader, PartitionId, SegmentConfig, SegmentedLog, StoredRecord,
-};
+use qune::frame::RawMessage;
+use qune::storage::{LogOffset, LogReader, PartitionId, SegmentConfig, SegmentedLog, StoredRecord};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -16,10 +14,8 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn temp_root(name: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let root = std::env::temp_dir().join(format!(
-        "chronos-dispatcher-{name}-{}-{n}",
-        std::process::id()
-    ));
+    let root =
+        std::env::temp_dir().join(format!("qune-dispatcher-{name}-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     root
@@ -67,7 +63,7 @@ fn zero_lanes_rejected() {
             reorder_capacity: 4,
             completion_capacity: 4,
             commit: CommitConfig::default(),
-            lane_batch: chronos_mq::batching::BatchPolicy::default(),
+            lane_batch: qune::batching::BatchPolicy::default(),
             metrics: None,
         },
         Arc::new(DurableVisibility::new()),
@@ -84,7 +80,7 @@ fn zero_lanes_rejected() {
             reorder_capacity: 4,
             completion_capacity: 4,
             commit: CommitConfig::default(),
-            lane_batch: chronos_mq::batching::BatchPolicy::default(),
+            lane_batch: qune::batching::BatchPolicy::default(),
             metrics: None,
         },
         Arc::new(DurableVisibility::new()),
@@ -111,7 +107,7 @@ async fn sequences_are_contiguous_and_per_key_order_preserved_in_storage() {
             reorder_capacity: 4,
             completion_capacity: 4,
             commit: CommitConfig::default(),
-            lane_batch: chronos_mq::batching::BatchPolicy::default(),
+            lane_batch: qune::batching::BatchPolicy::default(),
             metrics: None,
         },
         visibility.clone(),
@@ -189,7 +185,7 @@ fn test_config(root: PathBuf) -> DispatcherConfig {
         reorder_capacity: 2,
         completion_capacity: 4,
         commit: CommitConfig::default(),
-        lane_batch: chronos_mq::batching::BatchPolicy::default(),
+        lane_batch: qune::batching::BatchPolicy::default(),
         metrics: None,
     }
 }
@@ -198,7 +194,7 @@ async fn run_dispatcher_with(
     root: PathBuf,
     visibility: Arc<DurableVisibility>,
     messages: Vec<RawMessage>,
-) -> Vec<chronos_mq::dispatcher::LaneOutcome> {
+) -> Vec<qune::dispatcher::LaneOutcome> {
     let (tx, rx) = mpsc::channel(64);
     let handle = spawn_dispatcher(rx, test_config(root), visibility).unwrap();
     for message in messages {
@@ -368,7 +364,7 @@ async fn uncommitted_lane_records_are_discarded_on_recovery() {
 async fn journal_referencing_missing_lane_data_fails_startup() {
     let root = temp_root("journal-beyond-lane");
     {
-        let bytes = chronos_mq::commit::encode_entry(&JournalEntry {
+        let bytes = qune::commit::encode_entry(&JournalEntry {
             sequence: 0,
             partition: PartitionId(0),
             offset: LogOffset(5),
