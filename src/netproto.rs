@@ -74,6 +74,7 @@ pub const DELIVERY_STALE_SESSION: u8 = 2;
 pub const DELIVERY_INVALID: u8 = 3;
 pub const DELIVERY_DUPLICATE: u8 = 4;
 pub const DELIVERY_DEAD_LETTERED: u8 = 5;
+pub const DELIVERY_OFFSET_EXPIRED: u8 = 6;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ProduceRequest {

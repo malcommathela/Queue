@@ -67,6 +67,18 @@ pub struct Metrics {
     pub consumer_session_joins: AtomicU64,
     pub consumer_committed_advancement: AtomicU64,
     pub consumer_in_flight: AtomicU64,
+    pub retention_runs: AtomicU64,
+    pub retention_failures: AtomicU64,
+    pub segments_deleted: AtomicU64,
+    pub bytes_reclaimed: AtomicU64,
+    pub segments_blocked_by_consumer: AtomicU64,
+    pub segments_blocked_by_durability: AtomicU64,
+    pub segments_blocked_by_policy: AtomicU64,
+    pub storage_bytes: AtomicU64,
+    pub retained_bytes: AtomicU64,
+    pub retained_segments: AtomicU64,
+    pub oldest_retained_offset: AtomicU64,
+    pub newest_durable_offset: AtomicU64,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -104,6 +116,18 @@ pub struct MetricsSnapshot {
     pub consumer_session_joins: u64,
     pub consumer_committed_advancement: u64,
     pub consumer_in_flight: u64,
+    pub retention_runs: u64,
+    pub retention_failures: u64,
+    pub segments_deleted: u64,
+    pub bytes_reclaimed: u64,
+    pub segments_blocked_by_consumer: u64,
+    pub segments_blocked_by_durability: u64,
+    pub segments_blocked_by_policy: u64,
+    pub storage_bytes: u64,
+    pub retained_bytes: u64,
+    pub retained_segments: u64,
+    pub oldest_retained_offset: u64,
+    pub newest_durable_offset: u64,
 }
 
 impl Default for Metrics {
@@ -159,6 +183,18 @@ impl Default for Metrics {
             consumer_session_joins: AtomicU64::new(0),
             consumer_committed_advancement: AtomicU64::new(0),
             consumer_in_flight: AtomicU64::new(0),
+            retention_runs: AtomicU64::new(0),
+            retention_failures: AtomicU64::new(0),
+            segments_deleted: AtomicU64::new(0),
+            bytes_reclaimed: AtomicU64::new(0),
+            segments_blocked_by_consumer: AtomicU64::new(0),
+            segments_blocked_by_durability: AtomicU64::new(0),
+            segments_blocked_by_policy: AtomicU64::new(0),
+            storage_bytes: AtomicU64::new(0),
+            retained_bytes: AtomicU64::new(0),
+            retained_segments: AtomicU64::new(0),
+            oldest_retained_offset: AtomicU64::new(0),
+            newest_durable_offset: AtomicU64::new(0),
         }
     }
 }
@@ -387,6 +423,66 @@ impl Metrics {
                 "Deliveries currently in flight",
                 s.consumer_in_flight,
             ),
+            (
+                "chronos_retention_runs_total",
+                "Retention runs attempted",
+                s.retention_runs,
+            ),
+            (
+                "chronos_retention_failures_total",
+                "Retention runs that failed",
+                s.retention_failures,
+            ),
+            (
+                "chronos_segments_deleted_total",
+                "Segments deleted by retention",
+                s.segments_deleted,
+            ),
+            (
+                "chronos_bytes_reclaimed_total",
+                "Bytes reclaimed by retention",
+                s.bytes_reclaimed,
+            ),
+            (
+                "chronos_segments_blocked_by_consumer_total",
+                "Segments blocked by consumer pins",
+                s.segments_blocked_by_consumer,
+            ),
+            (
+                "chronos_segments_blocked_by_durability_total",
+                "Segments blocked by durability boundary",
+                s.segments_blocked_by_durability,
+            ),
+            (
+                "chronos_segments_blocked_by_policy_total",
+                "Segments blocked by retention policy",
+                s.segments_blocked_by_policy,
+            ),
+            (
+                "chronos_storage_bytes",
+                "Total segment bytes (last retention run)",
+                s.storage_bytes,
+            ),
+            (
+                "chronos_retained_bytes",
+                "Retained segment bytes (last retention run)",
+                s.retained_bytes,
+            ),
+            (
+                "chronos_retained_segments",
+                "Retained segment count (last retention run)",
+                s.retained_segments,
+            ),
+            (
+                "chronos_oldest_retained_offset",
+                "Oldest retained offset (last retention run)",
+                s.oldest_retained_offset,
+            ),
+            (
+                "chronos_newest_durable_offset",
+                "Newest durable offset (last retention run)",
+                s.newest_durable_offset,
+            ),
         ] {
             let metric_type = if name.ends_with("_total") {
                 "counter"
@@ -438,6 +534,20 @@ impl Metrics {
                 .consumer_committed_advancement
                 .load(Ordering::Relaxed),
             consumer_in_flight: self.consumer_in_flight.load(Ordering::Relaxed),
+            retention_runs: self.retention_runs.load(Ordering::Relaxed),
+            retention_failures: self.retention_failures.load(Ordering::Relaxed),
+            segments_deleted: self.segments_deleted.load(Ordering::Relaxed),
+            bytes_reclaimed: self.bytes_reclaimed.load(Ordering::Relaxed),
+            segments_blocked_by_consumer: self.segments_blocked_by_consumer.load(Ordering::Relaxed),
+            segments_blocked_by_durability: self
+                .segments_blocked_by_durability
+                .load(Ordering::Relaxed),
+            segments_blocked_by_policy: self.segments_blocked_by_policy.load(Ordering::Relaxed),
+            storage_bytes: self.storage_bytes.load(Ordering::Relaxed),
+            retained_bytes: self.retained_bytes.load(Ordering::Relaxed),
+            retained_segments: self.retained_segments.load(Ordering::Relaxed),
+            oldest_retained_offset: self.oldest_retained_offset.load(Ordering::Relaxed),
+            newest_durable_offset: self.newest_durable_offset.load(Ordering::Relaxed),
         }
     }
 }

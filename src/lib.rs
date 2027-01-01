@@ -7,5 +7,6 @@ pub mod frame;
 pub mod metrics;
 pub mod netproto;
 pub mod reorder;
+pub mod retention;
 pub mod server;
 pub mod storage;

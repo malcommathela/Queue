@@ -127,6 +127,44 @@ pub async fn load_committed(
     )))
 }
 
+pub async fn load_committed_if_present(
+    root: &Path,
+    group: &GroupId,
+    partition: PartitionId,
+) -> Result<Option<LogOffset>, StorageError> {
+    if !offset_path(root, group, partition).exists() {
+        return Ok(None);
+    }
+    Ok(Some(load_committed(root, group, partition).await?))
+}
+
+pub async fn list_legacy_committed(
+    root: &Path,
+    partition: PartitionId,
+) -> Result<Vec<(GroupId, LogOffset)>, StorageError> {
+    let base = root.join("offsets");
+    let mut entries = match tokio::fs::read_dir(&base).await {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut out = Vec::new();
+    while let Some(entry) = entries.next_entry().await? {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Ok(group) = GroupId::new(name) else {
+            continue;
+        };
+        if let Some(offset) = load_committed_if_present(root, &group, partition).await? {
+            out.push((group, offset));
+        }
+    }
+    out.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+    Ok(out)
+}
+
 async fn sync_dir(dir: &Path) -> Result<(), StorageError> {
     #[cfg(unix)]
     {

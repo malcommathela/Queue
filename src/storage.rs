@@ -101,6 +101,7 @@ pub enum StorageError {
     InvalidGroupId,
     OffsetOutOfRange {
         offset: LogOffset,
+        start: LogOffset,
         end: LogOffset,
     },
     OffsetRegression {
@@ -146,8 +147,11 @@ impl fmt::Display for StorageError {
                 )
             }
             Self::InvalidGroupId => write!(f, "invalid consumer group id"),
-            Self::OffsetOutOfRange { offset, end } => {
-                write!(f, "offset {offset} out of range, log end is {end}")
+            Self::OffsetOutOfRange { offset, start, end } => {
+                write!(
+                    f,
+                    "offset {offset} out of range, retained start is {start}, log end is {end}"
+                )
             }
             Self::OffsetRegression {
                 committed,
@@ -217,6 +221,164 @@ impl SegmentConfig {
         }
         Ok(())
     }
+}
+
+pub const RETENTION_MANIFEST_FILE: &str = "retention.manifest";
+const MANIFEST_VERSION: u8 = 1;
+const MANIFEST_BYTES: usize = 1 + 8 + 1 + 8 + 8 + 4;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PendingDelete {
+    pub base: LogOffset,
+    pub target_start: LogOffset,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RetentionManifest {
+    pub retained_start: LogOffset,
+    pub pending_delete: Option<PendingDelete>,
+}
+
+fn manifest_corruption(path: &Path, reason: &'static str) -> StorageError {
+    StorageError::Corruption {
+        path: path.to_path_buf(),
+        byte_offset: 0,
+        reason,
+    }
+}
+
+pub async fn load_retention_manifest(dir: &Path) -> Result<RetentionManifest, StorageError> {
+    let path = dir.join(RETENTION_MANIFEST_FILE);
+    let bytes = match tokio::fs::read(&path).await {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(RetentionManifest::default()),
+        Err(e) => return Err(e.into()),
+    };
+    if bytes.len() != MANIFEST_BYTES {
+        return Err(manifest_corruption(
+            &path,
+            "retention manifest has invalid length",
+        ));
+    }
+    if bytes[0] != MANIFEST_VERSION {
+        return Err(StorageError::UnsupportedVersion {
+            path,
+            byte_offset: 0,
+            found: bytes[0],
+        });
+    }
+    let stored_crc = u32::from_be_bytes(bytes[26..30].try_into().unwrap());
+    if crc32(&bytes[..26]) != stored_crc {
+        return Err(manifest_corruption(
+            &path,
+            "retention manifest crc32 mismatch",
+        ));
+    }
+    let retained_start = LogOffset(u64::from_be_bytes(bytes[1..9].try_into().unwrap()));
+    let pending_delete = match bytes[9] {
+        0 => None,
+        1 => Some(PendingDelete {
+            base: LogOffset(u64::from_be_bytes(bytes[10..18].try_into().unwrap())),
+            target_start: LogOffset(u64::from_be_bytes(bytes[18..26].try_into().unwrap())),
+        }),
+        _ => {
+            return Err(manifest_corruption(
+                &path,
+                "retention manifest pending flag invalid",
+            ))
+        }
+    };
+    if let Some(pending) = pending_delete {
+        if pending.target_start <= pending.base || pending.base < retained_start {
+            return Err(manifest_corruption(
+                &path,
+                "retention manifest pending delete inconsistent",
+            ));
+        }
+    }
+    Ok(RetentionManifest {
+        retained_start,
+        pending_delete,
+    })
+}
+
+pub async fn sync_parent_dir(dir: &Path) -> Result<(), StorageError> {
+    #[cfg(unix)]
+    {
+        tokio::fs::File::open(dir).await?.sync_all().await?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+    Ok(())
+}
+
+pub async fn persist_retention_manifest(
+    dir: &Path,
+    manifest: &RetentionManifest,
+) -> Result<(), StorageError> {
+    tokio::fs::create_dir_all(dir).await?;
+    let mut bytes = Vec::with_capacity(MANIFEST_BYTES);
+    bytes.push(MANIFEST_VERSION);
+    bytes.extend_from_slice(&manifest.retained_start.0.to_be_bytes());
+    match manifest.pending_delete {
+        None => {
+            bytes.push(0);
+            bytes.extend_from_slice(&[0u8; 16]);
+        }
+        Some(pending) => {
+            bytes.push(1);
+            bytes.extend_from_slice(&pending.base.0.to_be_bytes());
+            bytes.extend_from_slice(&pending.target_start.0.to_be_bytes());
+        }
+    }
+    let crc = crc32(&bytes);
+    bytes.extend_from_slice(&crc.to_be_bytes());
+    static MANIFEST_TMP_COUNTER: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    let tmp_path = dir.join(format!(
+        "retention.manifest.tmp-{}-{}",
+        std::process::id(),
+        MANIFEST_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    ));
+    {
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp_path)
+            .await?;
+        file.write_all(&bytes).await?;
+        file.sync_all().await?;
+    }
+    tokio::fs::rename(&tmp_path, dir.join(RETENTION_MANIFEST_FILE)).await?;
+    sync_parent_dir(dir).await?;
+    Ok(())
+}
+
+pub async fn reconcile_retention_manifest(dir: &Path) -> Result<RetentionManifest, StorageError> {
+    let mut manifest = load_retention_manifest(dir).await?;
+    if let Some(pending) = manifest.pending_delete {
+        let segment = segment_path(dir, pending.base);
+        if segment.exists() {
+            manifest.pending_delete = None;
+            persist_retention_manifest(dir, &manifest).await?;
+        } else {
+            manifest.retained_start = pending.target_start;
+            manifest.pending_delete = None;
+            persist_retention_manifest(dir, &manifest).await?;
+        }
+    }
+    Ok(manifest)
+}
+
+pub async fn retained_start(
+    root: &Path,
+    partition: PartitionId,
+) -> Result<LogOffset, StorageError> {
+    let manifest = load_retention_manifest(&partition.path_in(root)).await?;
+    Ok(manifest.retained_start)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -331,7 +493,7 @@ impl FaultKind {
     }
 }
 
-struct ScanFault {
+pub(crate) struct ScanFault {
     kind: FaultKind,
     byte_offset: u64,
     declared_total: Option<u64>,
@@ -483,13 +645,13 @@ async fn read_raw_record(
     }))
 }
 
-struct SegmentScan {
-    record_count: u64,
-    valid_end: u64,
-    fault: Option<ScanFault>,
+pub(crate) struct SegmentScan {
+    pub(crate) record_count: u64,
+    pub(crate) valid_end: u64,
+    pub(crate) fault: Option<ScanFault>,
 }
 
-async fn scan_segment(
+pub(crate) async fn scan_segment(
     path: &Path,
     max_record_size: usize,
     last_sequence: &mut Option<u64>,
@@ -519,6 +681,78 @@ async fn scan_segment(
     Ok(scan)
 }
 
+pub const SEQUENCE_CHECKPOINT_FILE: &str = "sequence.checkpoint";
+const CHECKPOINT_VERSION: u8 = 1;
+const CHECKPOINT_ENTRY_BYTES: usize = 4 + 1 + 4 + 8;
+
+fn encode_checkpoint_entry(sequence: u64) -> Vec<u8> {
+    let mut crc_data = Vec::with_capacity(1 + 8);
+    crc_data.push(CHECKPOINT_VERSION);
+    crc_data.extend_from_slice(&sequence.to_be_bytes());
+    let crc = crc32(&crc_data);
+    let mut out = Vec::with_capacity(CHECKPOINT_ENTRY_BYTES);
+    out.extend_from_slice(&13u32.to_be_bytes());
+    out.push(CHECKPOINT_VERSION);
+    out.extend_from_slice(&crc.to_be_bytes());
+    out.extend_from_slice(&sequence.to_be_bytes());
+    out
+}
+
+pub async fn load_sequence_checkpoint(dir: &Path) -> Result<Option<u64>, StorageError> {
+    let path = dir.join(SEQUENCE_CHECKPOINT_FILE);
+    let bytes = match tokio::fs::read(&path).await {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let mut max_sequence: Option<u64> = None;
+    let mut pos = 0usize;
+    let mut torn: Option<usize> = None;
+    while pos < bytes.len() {
+        if bytes.len() - pos < CHECKPOINT_ENTRY_BYTES {
+            torn = Some(pos);
+            break;
+        }
+        let is_final = pos + CHECKPOINT_ENTRY_BYTES >= bytes.len();
+        let entry_len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        let version = bytes[pos + 4];
+        let stored_crc = u32::from_be_bytes(bytes[pos + 5..pos + 9].try_into().unwrap());
+        let sequence = u64::from_be_bytes(bytes[pos + 9..pos + 17].try_into().unwrap());
+        let mut crc_data = Vec::with_capacity(9);
+        crc_data.push(version);
+        crc_data.extend_from_slice(&sequence.to_be_bytes());
+        if entry_len != 13 || version != CHECKPOINT_VERSION || crc32(&crc_data) != stored_crc {
+            if is_final {
+                torn = Some(pos);
+                break;
+            }
+            return Err(StorageError::Corruption {
+                path: path.clone(),
+                byte_offset: pos as u64,
+                reason: "sequence checkpoint journal corrupt",
+            });
+        }
+        max_sequence = Some(max_sequence.map_or(sequence, |current| current.max(sequence)));
+        pos += CHECKPOINT_ENTRY_BYTES;
+    }
+    if let Some(valid_end) = torn {
+        let file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .await?;
+        file.set_len(valid_end as u64).await?;
+        file.sync_all().await?;
+    }
+    Ok(max_sequence)
+}
+
+pub async fn sequence_checkpoint_floor(
+    root: &Path,
+    partition: PartitionId,
+) -> Result<Option<u64>, StorageError> {
+    load_sequence_checkpoint(&partition.path_in(root)).await
+}
+
 pub async fn recover_next_sequence(
     root: &Path,
     lane_count: usize,
@@ -527,7 +761,12 @@ pub async fn recover_next_sequence(
     let mut max_sequence: Option<u64> = None;
     for lane in 0..lane_count {
         let partition = PartitionId(lane as u32);
-        let mut reader = LogReader::open(root, partition, config, LogOffset::ZERO).await?;
+        reconcile_retention_manifest(&partition.path_in(root)).await?;
+        if let Some(floor) = sequence_checkpoint_floor(root, partition).await? {
+            max_sequence = Some(max_sequence.map_or(floor, |current| current.max(floor)));
+        }
+        let start = retained_start(root, partition).await?;
+        let mut reader = LogReader::open(root, partition, config, start).await?;
         while let Some(record) = reader.next_record().await? {
             max_sequence = Some(max_sequence.map_or(record.producer_sequence, |current| {
                 current.max(record.producer_sequence)
@@ -565,7 +804,9 @@ fn is_torn_tail(fault: &ScanFault, file_len: u64) -> bool {
     }
 }
 
-async fn list_segment_files(dir: &Path) -> Result<Vec<(LogOffset, PathBuf)>, StorageError> {
+pub(crate) async fn list_segment_files(
+    dir: &Path,
+) -> Result<Vec<(LogOffset, PathBuf)>, StorageError> {
     let mut out = Vec::new();
     let mut entries = match tokio::fs::read_dir(dir).await {
         Ok(entries) => entries,
@@ -596,11 +837,11 @@ async fn list_segment_files(dir: &Path) -> Result<Vec<(LogOffset, PathBuf)>, Sto
     Ok(out)
 }
 
-fn segment_path(dir: &Path, base: LogOffset) -> PathBuf {
+pub(crate) fn segment_path(dir: &Path, base: LogOffset) -> PathBuf {
     dir.join(format!("{:020}.seg", base.0))
 }
 
-async fn created_at(path: &Path) -> SystemTime {
+pub(crate) async fn created_at(path: &Path) -> SystemTime {
     match tokio::fs::metadata(path).await {
         Ok(meta) => meta
             .created()
@@ -617,8 +858,20 @@ pub struct SegmentedLog {
     segments: Vec<SegmentInfo>,
     active: Option<File>,
     end_offset: LogOffset,
+    start_offset: LogOffset,
     last_sequence: Option<u64>,
     recovery: RecoveryReport,
+    seq_checkpoint_file: Option<File>,
+    checkpoint_max: Option<u64>,
+}
+
+fn max_sequence(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.max(y)),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
 }
 
 impl SegmentedLog {
@@ -630,16 +883,32 @@ impl SegmentedLog {
         config.validate()?;
         let dir = partition.path_in(root);
         tokio::fs::create_dir_all(&dir).await?;
+        let manifest = reconcile_retention_manifest(&dir).await?;
+        let start_offset = manifest.retained_start;
+        let checkpoint_max = load_sequence_checkpoint(&dir).await?;
+        let checkpoint_path = dir.join(SEQUENCE_CHECKPOINT_FILE);
+        if !checkpoint_path.exists() {
+            let created = File::create(&checkpoint_path).await?;
+            created.sync_all().await?;
+            drop(created);
+            sync_parent_dir(&dir).await?;
+        }
+        let seq_checkpoint_file = Some(
+            tokio::fs::OpenOptions::new()
+                .append(true)
+                .open(&checkpoint_path)
+                .await?,
+        );
         let files = list_segment_files(&dir).await?;
         let mut segments: Vec<SegmentInfo> = Vec::new();
-        let mut end_offset = LogOffset::ZERO;
+        let mut end_offset = start_offset;
         let mut last_sequence: Option<u64> = None;
         let mut report = RecoveryReport::default();
         if files.is_empty() {
-            let path = segment_path(&dir, LogOffset::ZERO);
+            let path = segment_path(&dir, start_offset);
             File::create(&path).await?;
             segments.push(SegmentInfo {
-                base_offset: LogOffset::ZERO,
+                base_offset: start_offset,
                 size_bytes: 0,
                 record_count: 0,
                 created_at: created_at(&path).await,
@@ -687,6 +956,7 @@ impl SegmentedLog {
             }
         }
         report.segments = segments.len();
+        let last_sequence = max_sequence(last_sequence, checkpoint_max);
         let active_path = segments.last().unwrap().path.clone();
         let active = tokio::fs::OpenOptions::new()
             .append(true)
@@ -699,8 +969,11 @@ impl SegmentedLog {
             segments,
             active: Some(active),
             end_offset,
+            start_offset,
             last_sequence,
             recovery: report,
+            seq_checkpoint_file,
+            checkpoint_max,
         })
     }
 
@@ -710,6 +983,10 @@ impl SegmentedLog {
 
     pub fn end_offset(&self) -> LogOffset {
         self.end_offset
+    }
+
+    pub fn start_offset(&self) -> LogOffset {
+        self.start_offset
     }
 
     pub fn segments(&self) -> &[SegmentInfo] {
@@ -760,6 +1037,20 @@ impl SegmentedLog {
     }
 
     pub async fn sync_active(&mut self) -> Result<(), StorageError> {
+        if let Some(sequence) = self.last_sequence {
+            let needs_checkpoint = match self.checkpoint_max {
+                Some(max) => sequence > max,
+                None => true,
+            };
+            if needs_checkpoint {
+                let entry = encode_checkpoint_entry(sequence);
+                if let Some(file) = self.seq_checkpoint_file.as_mut() {
+                    file.write_all(&entry).await?;
+                    file.sync_all().await?;
+                }
+                self.checkpoint_max = Some(sequence);
+            }
+        }
         if let Some(file) = self.active.as_mut() {
             file.flush().await?;
             file.sync_all().await?;
@@ -768,9 +1059,10 @@ impl SegmentedLog {
     }
 
     pub async fn truncate_to(&mut self, end: LogOffset) -> Result<(), StorageError> {
-        if end > self.end_offset {
+        if end < self.start_offset || end > self.end_offset {
             return Err(StorageError::OffsetOutOfRange {
                 offset: end,
+                start: self.start_offset,
                 end: self.end_offset,
             });
         }
@@ -780,7 +1072,7 @@ impl SegmentedLog {
         let mut target_segment = 0usize;
         let mut target_byte: u64 = 0;
         let mut kept_sequence: Option<u64> = None;
-        let mut remaining = end.0;
+        let mut remaining = end.0 - self.start_offset.0;
         let mut found = false;
         for (idx, segment) in self.segments.iter().enumerate() {
             if remaining == 0 {
@@ -852,6 +1144,7 @@ impl SegmentedLog {
         if !found {
             return Err(StorageError::OffsetOutOfRange {
                 offset: end,
+                start: self.start_offset,
                 end: self.end_offset,
             });
         }
@@ -870,11 +1163,8 @@ impl SegmentedLog {
             file.set_len(target_byte).await?;
             file.sync_all().await?;
             self.segments[target_segment].size_bytes = target_byte;
-            self.segments[target_segment].record_count = if end.0 == 0 {
-                0
-            } else {
-                end.0 - self.segments[target_segment].base_offset.0
-            };
+            self.segments[target_segment].record_count =
+                end.0 - self.segments[target_segment].base_offset.0;
             self.active = Some(
                 tokio::fs::OpenOptions::new()
                     .append(true)
@@ -883,7 +1173,7 @@ impl SegmentedLog {
             );
         }
         self.end_offset = end;
-        self.last_sequence = kept_sequence;
+        self.last_sequence = max_sequence(kept_sequence, self.checkpoint_max);
         Ok(())
     }
 
@@ -954,9 +1244,18 @@ impl LogReader {
     ) -> Result<Self, StorageError> {
         config.validate()?;
         let dir = partition.path_in(root);
+        let manifest = load_retention_manifest(&dir).await?;
+        if manifest.pending_delete.is_some() {
+            return Err(StorageError::Corruption {
+                path: dir.join(RETENTION_MANIFEST_FILE),
+                byte_offset: 0,
+                reason: "retention deletion in progress; run recovery before reading",
+            });
+        }
+        let retained = manifest.retained_start;
         let files = list_segment_files(&dir).await?;
         let mut segments: Vec<SegmentInfo> = Vec::new();
-        let mut cumulative = LogOffset::ZERO;
+        let mut cumulative = retained;
         let mut last_sequence: Option<u64> = None;
         let file_count = files.len();
         for (idx, (base, path)) in files.into_iter().enumerate() {
@@ -983,9 +1282,10 @@ impl LogReader {
                 path,
             });
         }
-        if from > cumulative {
+        if from < retained || from > cumulative {
             return Err(StorageError::OffsetOutOfRange {
                 offset: from,
+                start: retained,
                 end: cumulative,
             });
         }
@@ -1005,6 +1305,7 @@ impl LogReader {
             max_record_size: config.max_record_size,
         };
         if reader.segments.is_empty() {
+            reader.next_offset = cumulative;
             return Ok(reader);
         }
         reader.open_segment(segment_idx).await?;
@@ -1023,6 +1324,7 @@ impl LogReader {
                 Ok(None) => {
                     return Err(StorageError::OffsetOutOfRange {
                         offset: from,
+                        start: retained,
                         end: reader.next_offset,
                     });
                 }
@@ -1030,6 +1332,7 @@ impl LogReader {
                 Err(ReadFault::Scan(_)) => {
                     return Err(StorageError::OffsetOutOfRange {
                         offset: from,
+                        start: retained,
                         end: reader.next_offset,
                     });
                 }
@@ -1102,7 +1405,7 @@ impl LogReader {
                     return Err(StorageError::Corruption {
                         path,
                         byte_offset: 0,
-                        reason: "first segment base offset is not zero",
+                        reason: "first segment base offset does not match reader position",
                     });
                 }
                 self.segments.push(SegmentInfo {
