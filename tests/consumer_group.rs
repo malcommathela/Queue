@@ -288,6 +288,165 @@ async fn restart_preserves_membership_epoch_and_fencing() {
 }
 
 #[tokio::test]
+async fn membership_survives_compaction_and_restart() {
+    let root = temp_root("membership-compaction");
+    let visibility = Arc::new(InMemoryVisibility::new());
+    seed_partition(&root, PartitionId(0), 1, 0, &visibility).await;
+    seed_partition(&root, PartitionId(1), 1, 10, &visibility).await;
+    let clock = Arc::new(ManualClock::new(0));
+    let config = ConsumerConfig {
+        journal_compact_bytes: 128,
+        ..group_config()
+    };
+    {
+        let coordinator = ConsumerCoordinator::open(
+            &root,
+            seg_config(),
+            visibility.clone(),
+            config,
+            clock.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+        coordinator
+            .join_group(&group("g"), &member("member-a"), &partitions(&[0, 1]))
+            .await
+            .unwrap();
+        coordinator
+            .join_group(&group("g"), &member("member-b"), &partitions(&[0, 1]))
+            .await
+            .unwrap();
+    }
+    let restarted = ConsumerCoordinator::open(
+        &root,
+        seg_config(),
+        visibility,
+        ConsumerConfig {
+            journal_compact_bytes: 128,
+            ..group_config()
+        },
+        clock,
+        None,
+    )
+    .await
+    .unwrap();
+    let members = restarted.group_members(&group("g")).await;
+    assert_eq!(members.len(), 2);
+    let mut all: Vec<u32> = members
+        .iter()
+        .flat_map(|m| m.owned.iter().map(|p| p.0))
+        .collect();
+    all.sort_unstable();
+    assert_eq!(all, vec![0, 1]);
+    let epoch = members[0].epoch;
+    assert!(epoch >= 2);
+    let hb = restarted
+        .heartbeat(&group("g"), &member("member-a"), epoch)
+        .await
+        .unwrap();
+    assert!(!hb.owned.is_empty());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn retention_respects_pins_while_rebalancing() {
+    let root = temp_root("retention-rebalance");
+    let visibility = Arc::new(InMemoryVisibility::new());
+    let small = SegmentConfig {
+        max_segment_size: 128,
+        max_segment_age: None,
+        max_record_size: 8192,
+    };
+    for p in 0..2u32 {
+        let partition = PartitionId(p);
+        let mut log = SegmentedLog::open(&root, partition, small).await.unwrap();
+        for i in 0..6u64 {
+            log.append(
+                u64::from(p) * 100 + i,
+                b"key",
+                format!("value-{i}").as_bytes(),
+            )
+            .await
+            .unwrap();
+        }
+        log.sync_active().await.unwrap();
+        visibility.advance(partition, qune::storage::LogOffset(6));
+    }
+    let coordinator = open_coordinator(&root, visibility, Arc::new(ManualClock::new(0))).await;
+    let a = coordinator
+        .join_group(&group("g"), &member("member-a"), &partitions(&[0, 1]))
+        .await
+        .unwrap();
+    for (partition, generation) in &a.owned {
+        let delivered = coordinator
+            .fetch(&group("g"), *partition, *generation, 2)
+            .await
+            .unwrap();
+        for record in &delivered {
+            coordinator
+                .ack(
+                    &group("g"),
+                    *partition,
+                    *generation,
+                    record.delivery_id,
+                    record.offset,
+                )
+                .await
+                .unwrap();
+        }
+    }
+    coordinator
+        .leave_group(&group("g"), &member("member-a"), a.epoch)
+        .await
+        .unwrap();
+    coordinator
+        .join_group(&group("g"), &member("member-b"), &partitions(&[0, 1]))
+        .await
+        .unwrap();
+    let pins: Vec<qune::retention::ConsumerPinInput> = coordinator
+        .consumer_pins(PartitionId(0))
+        .await
+        .into_iter()
+        .map(|pin| qune::retention::ConsumerPinInput {
+            group: pin.group.as_str().to_string(),
+            committed: pin.committed,
+            reliable: true,
+            session_active: pin.session_active,
+            last_activity_ms: pin.last_activity_ms,
+        })
+        .collect();
+    assert_eq!(pins[0].committed, qune::storage::LogOffset(2));
+    assert!(pins
+        .iter()
+        .all(|pin| pin.committed == qune::storage::LogOffset(2)));
+    let report = qune::retention::enforce_retention(
+        &root,
+        PartitionId(0),
+        seg_config(),
+        &qune::retention::RetentionPolicy {
+            max_bytes_per_partition: Some(1),
+            ..Default::default()
+        },
+        qune::storage::LogOffset(6),
+        &pins,
+        std::time::SystemTime::now() + Duration::from_secs(3600),
+        0,
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        qune::storage::retained_start(&root, PartitionId(0))
+            .await
+            .unwrap(),
+        qune::storage::LogOffset::ZERO.min(report.retained_start)
+    );
+    assert!(report.retained_start.0 <= 2);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
 async fn independent_groups_do_not_interfere() {
     let root = temp_root("independent-groups");
     let visibility = Arc::new(InMemoryVisibility::new());
@@ -399,6 +558,7 @@ async fn group_protocol_over_tcp_assigns_and_fences() {
         .await
         .unwrap(),
     );
+    let coordinator_probe = coordinator.clone();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -469,6 +629,39 @@ async fn group_protocol_over_tcp_assigns_and_fences() {
     let (_, _, status) = qune::netproto::parse_group_response(&frame.body).unwrap();
     assert_eq!(status, DELIVERY_STALE_SESSION);
     drop(write_half);
+
+    let stream2 = TcpStream::connect(addr).await.unwrap();
+    let (read_half2, mut write_half2) = stream2.into_split();
+    let mut reader2 = BufReader::new(read_half2);
+    write_half2
+        .write_all(&encode_join_group_v2(1, "member-z", "g"))
+        .await
+        .unwrap();
+    let frame = tokio::time::timeout(Duration::from_secs(10), read_v2_frame(&mut reader2))
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("closed");
+    let (_, _, status) = qune::netproto::parse_group_response(&frame.body).unwrap();
+    assert_eq!(status, DELIVERY_OK);
+    assert_eq!(coordinator_probe.group_members(&group("g")).await.len(), 1);
+    drop(write_half2);
+    drop(reader2);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if coordinator_probe
+            .group_members(&group("g"))
+            .await
+            .is_empty()
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "disconnect did not leave group"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(10), server).await;
     drop(broker_ingress);
