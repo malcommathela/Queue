@@ -209,6 +209,7 @@ async fn start_broker(
             segment_config,
             visibility,
             lane_count,
+            coordinator: None,
         }),
         ..ServerConfig::default()
     };

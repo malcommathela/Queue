@@ -50,6 +50,14 @@ pub const OP_FETCH: u8 = 0x20;
 pub const OP_FETCH_RESPONSE: u8 = 0x21;
 pub const OP_COMMIT_OFFSET: u8 = 0x30;
 pub const OP_COMMIT_ACK: u8 = 0x31;
+pub const OP_JOIN_GROUP: u8 = 0x40;
+pub const OP_JOIN_ACK: u8 = 0x41;
+pub const OP_RELIABLE_FETCH: u8 = 0x42;
+pub const OP_RELIABLE_FETCH_RESPONSE: u8 = 0x43;
+pub const OP_DELIVERY_ACK: u8 = 0x44;
+pub const OP_DELIVERY_ACK_RESPONSE: u8 = 0x45;
+pub const OP_DELIVERY_NACK: u8 = 0x46;
+pub const OP_DELIVERY_NACK_RESPONSE: u8 = 0x47;
 
 pub const MAX_V2_BODY: usize = 1 << 20;
 pub const MAX_GROUP_LEN: usize = 64;
@@ -59,6 +67,13 @@ pub const ACK_COMMITTED: u8 = 0;
 pub const ACK_DUPLICATE: u8 = 1;
 pub const ACK_OUT_OF_ORDER: u8 = 2;
 pub const ACK_ERROR: u8 = 3;
+
+pub const DELIVERY_OK: u8 = 0;
+pub const DELIVERY_ERROR: u8 = 1;
+pub const DELIVERY_STALE_SESSION: u8 = 2;
+pub const DELIVERY_INVALID: u8 = 3;
+pub const DELIVERY_DUPLICATE: u8 = 4;
+pub const DELIVERY_DEAD_LETTERED: u8 = 5;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ProduceRequest {
@@ -276,6 +291,205 @@ pub fn parse_commit(body: &[u8]) -> Result<(u32, u64, String), FrameError> {
         offset,
         String::from_utf8_lossy(&body[14..]).into_owned(),
     ))
+}
+
+fn frame_wrap(opcode: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5 + body.len());
+    out.push(opcode);
+    out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    out.extend_from_slice(body);
+    out
+}
+
+pub fn encode_join_group(partition: u32, group: &str) -> Vec<u8> {
+    let mut body = Vec::with_capacity(4 + 2 + group.len());
+    body.extend_from_slice(&partition.to_be_bytes());
+    body.extend_from_slice(&(group.len() as u16).to_be_bytes());
+    body.extend_from_slice(group.as_bytes());
+    frame_wrap(OP_JOIN_GROUP, &body)
+}
+
+pub fn parse_join_group(body: &[u8]) -> Result<(u32, String), FrameError> {
+    if body.len() < 6 {
+        return Err(FrameError::InvalidFrameLength {
+            frame_len: body.len(),
+        });
+    }
+    let partition = be_u32(&body[0..4]);
+    let group_len = be_u16(&body[4..6]) as usize;
+    if group_len == 0 || group_len > MAX_GROUP_LEN || 6 + group_len != body.len() {
+        return Err(FrameError::InconsistentLengths {
+            frame_len: body.len(),
+            key_len: group_len,
+            value_len: 0,
+        });
+    }
+    Ok((partition, String::from_utf8_lossy(&body[6..]).into_owned()))
+}
+
+pub fn encode_reliable_fetch(
+    partition: u32,
+    generation: u64,
+    max_records: u32,
+    group: &str,
+) -> Vec<u8> {
+    let mut body = Vec::with_capacity(4 + 8 + 4 + 2 + group.len());
+    body.extend_from_slice(&partition.to_be_bytes());
+    body.extend_from_slice(&generation.to_be_bytes());
+    body.extend_from_slice(&max_records.to_be_bytes());
+    body.extend_from_slice(&(group.len() as u16).to_be_bytes());
+    body.extend_from_slice(group.as_bytes());
+    frame_wrap(OP_RELIABLE_FETCH, &body)
+}
+
+pub fn parse_reliable_fetch(body: &[u8]) -> Result<(u32, u64, u32, String), FrameError> {
+    if body.len() < 18 {
+        return Err(FrameError::InvalidFrameLength {
+            frame_len: body.len(),
+        });
+    }
+    let partition = be_u32(&body[0..4]);
+    let generation = be_u64(&body[4..12]);
+    let max_records = be_u32(&body[12..16]);
+    let group_len = be_u16(&body[16..18]) as usize;
+    if group_len == 0
+        || group_len > MAX_GROUP_LEN
+        || 18 + group_len != body.len()
+        || max_records == 0
+        || max_records > MAX_FETCH_RECORDS
+    {
+        return Err(FrameError::InconsistentLengths {
+            frame_len: body.len(),
+            key_len: group_len,
+            value_len: max_records as usize,
+        });
+    }
+    Ok((
+        partition,
+        generation,
+        max_records,
+        String::from_utf8_lossy(&body[18..]).into_owned(),
+    ))
+}
+
+pub fn encode_delivery_ack(
+    partition: u32,
+    generation: u64,
+    delivery_id: u64,
+    offset: u64,
+    group: &str,
+) -> Vec<u8> {
+    let mut body = Vec::with_capacity(4 + 8 + 8 + 8 + 2 + group.len());
+    body.extend_from_slice(&partition.to_be_bytes());
+    body.extend_from_slice(&generation.to_be_bytes());
+    body.extend_from_slice(&delivery_id.to_be_bytes());
+    body.extend_from_slice(&offset.to_be_bytes());
+    body.extend_from_slice(&(group.len() as u16).to_be_bytes());
+    body.extend_from_slice(group.as_bytes());
+    frame_wrap(OP_DELIVERY_ACK, &body)
+}
+
+pub fn encode_delivery_nack(
+    partition: u32,
+    generation: u64,
+    delivery_id: u64,
+    offset: u64,
+    group: &str,
+    reason: &str,
+) -> Vec<u8> {
+    let mut body = Vec::with_capacity(4 + 8 + 8 + 8 + 2 + group.len() + 2 + reason.len());
+    body.extend_from_slice(&partition.to_be_bytes());
+    body.extend_from_slice(&generation.to_be_bytes());
+    body.extend_from_slice(&delivery_id.to_be_bytes());
+    body.extend_from_slice(&offset.to_be_bytes());
+    body.extend_from_slice(&(group.len() as u16).to_be_bytes());
+    body.extend_from_slice(group.as_bytes());
+    body.extend_from_slice(&(reason.len() as u16).to_be_bytes());
+    body.extend_from_slice(reason.as_bytes());
+    frame_wrap(OP_DELIVERY_NACK, &body)
+}
+
+pub fn parse_delivery_ack(body: &[u8]) -> Result<(u32, u64, u64, u64, String), FrameError> {
+    if body.len() < 30 {
+        return Err(FrameError::InvalidFrameLength {
+            frame_len: body.len(),
+        });
+    }
+    let partition = be_u32(&body[0..4]);
+    let generation = be_u64(&body[4..12]);
+    let delivery_id = be_u64(&body[12..20]);
+    let offset = be_u64(&body[20..28]);
+    let group_len = be_u16(&body[28..30]) as usize;
+    if group_len == 0 || group_len > MAX_GROUP_LEN || 30 + group_len != body.len() {
+        return Err(FrameError::InconsistentLengths {
+            frame_len: body.len(),
+            key_len: group_len,
+            value_len: 0,
+        });
+    }
+    Ok((
+        partition,
+        generation,
+        delivery_id,
+        offset,
+        String::from_utf8_lossy(&body[30..]).into_owned(),
+    ))
+}
+
+pub fn parse_delivery_nack(
+    body: &[u8],
+) -> Result<(u32, u64, u64, u64, String, String), FrameError> {
+    if body.len() < 30 {
+        return Err(FrameError::InvalidFrameLength {
+            frame_len: body.len(),
+        });
+    }
+    let partition = be_u32(&body[0..4]);
+    let generation = be_u64(&body[4..12]);
+    let delivery_id = be_u64(&body[12..20]);
+    let offset = be_u64(&body[20..28]);
+    let group_len = be_u16(&body[28..30]) as usize;
+    if group_len == 0 || group_len > MAX_GROUP_LEN || body.len() < 30 + group_len + 2 {
+        return Err(FrameError::InconsistentLengths {
+            frame_len: body.len(),
+            key_len: group_len,
+            value_len: 0,
+        });
+    }
+    let group_end = 30 + group_len;
+    let reason_len = be_u16(&body[group_end..group_end + 2]) as usize;
+    if reason_len > 255 || group_end + 2 + reason_len != body.len() {
+        return Err(FrameError::InconsistentLengths {
+            frame_len: body.len(),
+            key_len: group_len,
+            value_len: reason_len,
+        });
+    }
+    Ok((
+        partition,
+        generation,
+        delivery_id,
+        offset,
+        String::from_utf8_lossy(&body[30..group_end]).into_owned(),
+        String::from_utf8_lossy(&body[group_end + 2..]).into_owned(),
+    ))
+}
+
+pub fn encode_join_ack(partition: u32, generation: u64, committed: u64, status: u8) -> Vec<u8> {
+    let mut body = Vec::with_capacity(4 + 8 + 8 + 1);
+    body.extend_from_slice(&partition.to_be_bytes());
+    body.extend_from_slice(&generation.to_be_bytes());
+    body.extend_from_slice(&committed.to_be_bytes());
+    body.push(status);
+    frame_wrap(OP_JOIN_ACK, &body)
+}
+
+pub fn encode_delivery_response(opcode: u8, partition: u32, committed: u64, status: u8) -> Vec<u8> {
+    let mut body = Vec::with_capacity(4 + 8 + 1);
+    body.extend_from_slice(&partition.to_be_bytes());
+    body.extend_from_slice(&committed.to_be_bytes());
+    body.push(status);
+    frame_wrap(opcode, &body)
 }
 
 // ---------------------------------------------------------------------------

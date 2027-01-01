@@ -138,11 +138,11 @@ pub fn retry_delay_ms(
         .saturating_mul(1u64 << shift)
         .min(config.max_retry_delay_ms);
     let span = base / 4 + 1;
-    let hashed = delivery_id
-        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    let hashed = delivery_id.wrapping_mul(0x9E37_79B9_7F4A_7C15)
         ^ offset.wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
         ^ (attempt_failed as u64).wrapping_mul(0x1656_67B1_9E37_79F9);
-    base.saturating_add((hashed >> 16) % span).min(config.max_retry_delay_ms)
+    base.saturating_add((hashed >> 16) % span)
+        .min(config.max_retry_delay_ms)
 }
 
 #[derive(Debug)]
@@ -175,10 +175,9 @@ impl fmt::Display for CoordinatorError {
                 committed,
                 attempted,
             } => write!(f, "offset regression from {committed} to {attempted}"),
-            Self::BeyondVisible {
-                attempted,
-                visible,
-            } => write!(f, "offset {attempted} beyond visible end {visible}"),
+            Self::BeyondVisible { attempted, visible } => {
+                write!(f, "offset {attempted} beyond visible end {visible}")
+            }
             Self::DlqWriteFailed => write!(f, "dead-letter write failed"),
         }
     }
@@ -515,8 +514,7 @@ impl DlqStore {
                 torn = Some(pos);
                 break;
             }
-            let entry_len =
-                u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+            let entry_len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
             let total = 4usize.checked_add(entry_len);
             let total = match total {
                 Some(value) => value,
@@ -563,7 +561,10 @@ impl DlqStore {
             pos += total;
         }
         if let Some(valid_end) = torn {
-            let file = tokio::fs::OpenOptions::new().write(true).open(&path).await?;
+            let file = tokio::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .await?;
             file.set_len(valid_end as u64).await?;
             file.sync_all().await?;
         }
@@ -818,9 +819,7 @@ fn apply_journal_entry(
                 let due = cursor.u64()?;
                 let pending_state = match state_kind {
                     0 => PendingState::InFlight { deadline_ms: due },
-                    1 => PendingState::Retry {
-                        not_before_ms: due,
-                    },
+                    1 => PendingState::Retry { not_before_ms: due },
                     _ => return Err(cursor.corrupt("invalid snapshot pending state")),
                 };
                 pending.insert(
@@ -900,8 +899,7 @@ impl ConsumerCoordinator {
                 let is_final = pos + total >= bytes.len();
                 let version = bytes[pos + 4];
                 let kind = bytes[pos + 9];
-                let stored_crc =
-                    u32::from_be_bytes(bytes[pos + 5..pos + 9].try_into().unwrap());
+                let stored_crc = u32::from_be_bytes(bytes[pos + 5..pos + 9].try_into().unwrap());
                 let mut crc_data = Vec::with_capacity(entry_len - 4);
                 crc_data.push(version);
                 crc_data.push(kind);
@@ -1086,13 +1084,8 @@ impl ConsumerCoordinator {
         partition: PartitionId,
         offset: LogOffset,
     ) -> Result<StoredRecord, CoordinatorError> {
-        let mut reader = LogReader::open(
-            &self.root,
-            partition,
-            self.segment_config,
-            offset,
-        )
-        .await?;
+        let mut reader =
+            LogReader::open(&self.root, partition, self.segment_config, offset).await?;
         match reader.next_record().await? {
             Some(record) if record.offset == offset => Ok(record),
             _ => Err(StorageError::Corruption {
@@ -1235,7 +1228,8 @@ impl ConsumerCoordinator {
         let mut inner = self.inner.lock().await;
         self.ensure_group(&mut inner, group, partition).await?;
         let now_ms = self.now_ms();
-        self.sweep_locked(&mut inner, group, partition, now_ms).await?;
+        self.sweep_locked(&mut inner, group, partition, now_ms)
+            .await?;
         let (committed, active, current_generation, next_offset, capacity) = {
             let state = inner
                 .groups
@@ -1273,7 +1267,10 @@ impl ConsumerCoordinator {
                     break;
                 }
                 if let PendingState::Retry { not_before_ms } = pending.state {
-                    if not_before_ms <= now_ms && *offset >= committed.0 {
+                    if not_before_ms <= now_ms
+                        && *offset >= committed.0
+                        && pending.attempt < self.config.max_attempts
+                    {
                         let record = self.read_at(partition, LogOffset(*offset)).await?;
                         candidates.push((LogOffset(*offset), record, pending.attempt));
                     }
@@ -1281,13 +1278,8 @@ impl ConsumerCoordinator {
             }
         }
         if candidates.len() < capacity && next_offset < visible_end {
-            let mut reader = LogReader::open(
-                &self.root,
-                partition,
-                self.segment_config,
-                next_offset,
-            )
-            .await?;
+            let mut reader =
+                LogReader::open(&self.root, partition, self.segment_config, next_offset).await?;
             while candidates.len() < capacity && reader.next_offset() < visible_end {
                 match reader.next_record().await? {
                     Some(record) => {
@@ -1395,11 +1387,7 @@ impl ConsumerCoordinator {
                 .groups
                 .get(&(group.clone(), partition))
                 .expect("group ensured");
-            (
-                state.committed,
-                state.session_active,
-                state.generation,
-            )
+            (state.committed, state.session_active, state.generation)
         };
         if !active || generation != current_generation {
             self.fencing_failure();
@@ -1621,9 +1609,7 @@ impl ConsumerCoordinator {
                 was_in_flight = pending.state.is_in_flight();
                 pending.delivery_id = 0;
                 pending.attempt = attempt;
-                pending.state = PendingState::Retry {
-                    not_before_ms,
-                };
+                pending.state = PendingState::Retry { not_before_ms };
             }
         }
         if was_in_flight {
@@ -1810,12 +1796,8 @@ impl ConsumerCoordinator {
                     Err(error) => return Err(error),
                 }
             } else if current.state.is_in_flight() {
-                let delay = retry_delay_ms(
-                    &self.config,
-                    current.attempt,
-                    current.delivery_id,
-                    offset.0,
-                );
+                let delay =
+                    retry_delay_ms(&self.config, current.attempt, current.delivery_id, offset.0);
                 self.journal_retry(
                     inner,
                     group,
@@ -1888,7 +1870,8 @@ impl ConsumerCoordinator {
             state.committed = offset;
             state.prune_below_committed();
             if let Some(metrics) = &self.metrics {
-                let _ = counter_sub_saturating(&metrics.consumer_in_flight, in_flight_removed as u64);
+                let _ =
+                    counter_sub_saturating(&metrics.consumer_in_flight, in_flight_removed as u64);
             }
             offset.0.saturating_sub(committed_before.0)
         };
