@@ -40,11 +40,38 @@ async fn wait_leader(nodes: &[(u64, &qune::cluster::ClusterNode)]) -> u64 {
     loop {
         for (id, node) in nodes {
             if node.is_leader() {
-                return *id;
+                // Confirm stability: leader must still hold leadership (and
+                // no peer also claims it) after a short grace window, so a
+                // transient election win does not race the first propose.
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let leaders: Vec<u64> = nodes
+                    .iter()
+                    .filter(|(_, n)| n.is_leader())
+                    .map(|(i, _)| *i)
+                    .collect();
+                if leaders.len() == 1 && leaders[0] == *id {
+                    return *id;
+                }
             }
         }
         assert!(std::time::Instant::now() < deadline, "no leader elected");
         tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn propose_with_retry(node: &qune::cluster::ClusterNode, req: ReplRequest) -> ReplResponse {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        match node.propose(req.clone()).await {
+            Ok(r) => return r,
+            Err(e) => {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "propose kept failing: {e}"
+                );
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
     }
 }
 
@@ -162,15 +189,11 @@ async fn three_node_cluster_replicates_and_fails_over() {
         .find(|i| *i as u64 + 1 == new_leader_id)
         .expect("new leader among remaining");
     let new_leader = nodes[new_leader_idx].as_ref().unwrap();
-    let response = new_leader
-        .propose(ReplRequest::produce(
-            PartitionId(0),
-            b"k3".to_vec(),
-            b"v3".to_vec(),
-            Some((7, 2)),
-        ))
-        .await
-        .unwrap();
+    let response = propose_with_retry(
+        new_leader,
+        ReplRequest::produce(PartitionId(0), b"k3".to_vec(), b"v3".to_vec(), Some((7, 2))),
+    )
+    .await;
     assert_eq!(
         response,
         ReplResponse::Produce {

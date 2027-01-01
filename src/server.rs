@@ -825,7 +825,7 @@ async fn handle_v2_produce(
     // work — its durability is uncertain. Refuse with an error ack rather
     // than queueing into a dead pipeline or (worse) acking success.
     if let Some(health) = &broker.health {
-        if health.is_failed() || !health.is_ready() {
+        if health.is_failed() || (health.has_health_gate() && !health.is_ready()) {
             tracing::warn!("produce refused: pipeline unhealthy");
             return Some(ProduceAck {
                 producer_id,

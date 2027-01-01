@@ -311,6 +311,10 @@ impl PipelineHealth {
         *self.health_gate.lock().unwrap() = Some(gate);
     }
 
+    pub fn has_health_gate(&self) -> bool {
+        self.health_gate.lock().unwrap().is_some()
+    }
+
     pub fn health_gate_ready(&self) -> bool {
         match self.health_gate.lock().unwrap().as_ref() {
             None => true,
