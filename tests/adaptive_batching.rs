@@ -29,6 +29,7 @@ fn temp_root(name: &str) -> PathBuf {
 
 fn config(root: PathBuf, lane_batch: BatchPolicy, commit: CommitConfig) -> DispatcherConfig {
     DispatcherConfig {
+        replication: None,
         storage_root: root,
         lane_count: 4,
         lane_capacity: 64,

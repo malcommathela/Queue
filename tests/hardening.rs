@@ -51,6 +51,7 @@ const SEG: SegmentConfig = SegmentConfig {
 
 fn tiny_config(root: PathBuf) -> DispatcherConfig {
     DispatcherConfig {
+        replication: None,
         storage_root: root,
         lane_count: 2,
         lane_capacity: 2,

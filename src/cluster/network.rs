@@ -255,10 +255,9 @@ pub async fn spawn_rpc_server(
                         RpcRequest::Append(rpc) => {
                             let fallback = rpc
                                 .prev_log_id
-                                .clone()
-                                .or_else(|| rpc.entries.first().map(|e| e.log_id.clone()))
+                                .or_else(|| rpc.entries.first().map(|e| e.log_id))
                                 .unwrap_or_else(|| {
-                                    openraft::log_id::LogId::new(rpc.vote.leader_id().clone(), 0)
+                                    openraft::log_id::LogId::new(*rpc.vote.leader_id(), 0)
                                 });
                             let result = raft.append_entries(rpc).await;
                             RpcResponse::Append(match result {

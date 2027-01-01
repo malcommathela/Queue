@@ -16,6 +16,7 @@ pub struct CompletionEvent {
     /// slot state — the coordinator pairs it with the retired sequence.
     pub producer: Option<(u16, u64)>,
     pub resp: Option<tokio::sync::oneshot::Sender<crate::commit::IngressAck>>,
+    pub payload: Option<(Vec<u8>, Vec<u8>)>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -29,6 +30,7 @@ pub struct Retired {
     pub completion: Completion,
     pub producer: Option<(u16, u64)>,
     pub resp: Option<tokio::sync::oneshot::Sender<crate::commit::IngressAck>>,
+    pub payload: Option<(Vec<u8>, Vec<u8>)>,
 }
 
 #[derive(Debug)]
@@ -261,6 +263,7 @@ impl ReorderBuffer {
             completion: event.completion,
             producer: event.producer,
             resp: event.resp,
+            payload: event.payload,
         })
     }
 

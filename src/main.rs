@@ -9,7 +9,7 @@ use qune::frame::{FrameLimits, RawMessage};
 use qune::metrics::Metrics;
 use qune::retention::{enforce_retention, ConsumerPinInput, RetentionFaults, RetentionPolicy};
 use qune::server::{run_server_with_config, ServerConfig, V2Broker};
-use qune::storage::PartitionId;
+use qune::storage::{PartitionId, SegmentConfig};
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -77,9 +77,102 @@ async fn main() -> io::Result<()> {
         }
     });
     let visibility = Arc::new(DurableVisibility::new());
+    let health = Arc::new(PipelineHealth::new());
+    // --- Cluster mode (opt-in via QUNE_CLUSTER_PEERS=id=addr,...) ---
+    // Single-node mode (default) is unchanged. In cluster mode the Raft
+    // state machine is the only writer to segments/journal; followers
+    // serve no producer/consumer traffic and the health gate closes.
+    let cluster_node: Option<Arc<qune::cluster::ClusterNode>> =
+        if let Some(spec) = env_value("QUNE_CLUSTER_PEERS").filter(|s| !s.is_empty()) {
+            let node_id: u64 = env_value("QUNE_CLUSTER_NODE_ID")
+                .and_then(|v| v.parse().ok())
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "QUNE_CLUSTER_NODE_ID required in cluster mode",
+                    )
+                })?;
+            let mut peers = std::collections::BTreeMap::new();
+            for part in spec.split(',') {
+                let part = part.trim();
+                if part.is_empty() {
+                    continue;
+                }
+                let (id_s, addr) = part.split_once('=').ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "QUNE_CLUSTER_PEERS must be id=addr,...",
+                    )
+                })?;
+                let id: u64 = id_s.trim().parse().map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "invalid cluster node id")
+                })?;
+                peers.insert(id, addr.trim().to_string());
+            }
+            if peers.len() < 3 || peers.len() % 2 == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "cluster requires an odd voter count >= 3",
+                ));
+            }
+            if node_id == 0 || !peers.contains_key(&node_id) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "QUNE_CLUSTER_NODE_ID not in QUNE_CLUSTER_PEERS",
+                ));
+            }
+            let rpc_addr = peers.get(&node_id).cloned().unwrap();
+            let init = env_value("QUNE_CLUSTER_INITIALIZE")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            let cc = ConsumerConfig {
+                ack_timeout_ms: env_u64("QUNE_CONSUMER_ACK_TIMEOUT_MS")
+                    .unwrap_or(ConsumerConfig::default().ack_timeout_ms),
+                max_attempts: env_value("QUNE_CONSUMER_MAX_ATTEMPTS")
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .filter(|v| *v > 0)
+                    .unwrap_or(ConsumerConfig::default().max_attempts),
+                initial_retry_delay_ms: env_u64("QUNE_CONSUMER_INITIAL_RETRY_DELAY_MS")
+                    .unwrap_or(ConsumerConfig::default().initial_retry_delay_ms),
+                max_retry_delay_ms: env_u64("QUNE_CONSUMER_MAX_RETRY_DELAY_MS")
+                    .unwrap_or(ConsumerConfig::default().max_retry_delay_ms),
+                max_in_flight: env_usize("QUNE_CONSUMER_MAX_IN_FLIGHT")
+                    .unwrap_or(ConsumerConfig::default().max_in_flight),
+                journal_compact_bytes: ConsumerConfig::default().journal_compact_bytes,
+                member_lease_ms: env_u64("QUNE_CONSUMER_MEMBER_LEASE_MS")
+                    .unwrap_or(ConsumerConfig::default().member_lease_ms),
+            };
+            let node = qune::cluster::start_cluster_node(
+                qune::cluster::ClusterConfig {
+                    node_id,
+                    peers: peers.clone(),
+                    rpc_addr,
+                    root: storage_root.clone(),
+                    segment_config: SegmentConfig::default(),
+                    partition_count: 4,
+                    consumer_config: cc,
+                },
+                visibility.clone(),
+                init,
+            )
+            .await
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            health.apply_health_gate(Arc::new(qune::cluster::ClusterHealthGate::new(
+                node_id,
+                node.raft.clone(),
+                peers.len(),
+            )));
+            node.attach_health(health.clone());
+            Some(node)
+        } else {
+            None
+        };
     let config = DispatcherConfig {
         storage_root: storage_root.clone(),
         metrics: Some(metrics.clone()),
+        replication: cluster_node
+            .clone()
+            .map(|n| n as Arc<dyn qune::dispatcher::ProduceReplicator>),
         ..DispatcherConfig::default()
     };
     let lane_count = config.lane_count;
@@ -88,7 +181,6 @@ async fn main() -> io::Result<()> {
     // Any fatal lane/coordinator/dispatcher failure marks it failed; the
     // supervisor below stops admission (server shutdown) immediately, so
     // no new producer can be acked after durability became uncertain.
-    let health = Arc::new(PipelineHealth::new());
     let dispatcher =
         spawn_dispatcher_v2_supervised(ingress_rx, config, visibility.clone(), health.clone())?;
     let consumer_config = ConsumerConfig {
@@ -123,6 +215,10 @@ async fn main() -> io::Result<()> {
             io::Error::other(format!("consumer coordinator failed to open: {error}"))
         })?,
     );
+    if let Some(node) = &cluster_node {
+        let hook: Arc<dyn qune::consumer_coordinator::ReplicationHook> = node.clone();
+        coordinator.set_replication_hook(Some(hook)).await;
+    }
     let retention_policy = RetentionPolicy {
         max_bytes_per_partition: env_u64("QUNE_RETENTION_MAX_BYTES_PER_PARTITION"),
         max_age: env_u64("QUNE_RETENTION_MAX_AGE_SECS").map(Duration::from_secs),
@@ -149,6 +245,7 @@ async fn main() -> io::Result<()> {
             visibility,
             lane_count,
             coordinator: Some(coordinator),
+            cluster: cluster_node.clone(),
         }),
     };
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -203,7 +300,19 @@ async fn main() -> io::Result<()> {
                             continue;
                         }
                     }
-                    let visible_end = retention_visibility.visible_end(partition);
+                    let mut visible_end = retention_visibility.visible_end(partition);
+                    if let Some(node) = &cluster_node {
+                        // Retention watermark: never delete past what every
+                        // replica has durably applied. Min across nodes is
+                        // approximated by this node's applied end gated on
+                        // quorum; followers behind block via health gate.
+                        let replicated = node.state_machine.replicated_visible_end(partition).await;
+                        visible_end = qune::storage::LogOffset(visible_end.0.min(replicated));
+                        if !node.quorum_available() {
+                            retention_metrics.inc(&retention_metrics.retention_failures);
+                            continue;
+                        }
+                    }
                     match enforce_retention(
                         &retention_root,
                         partition,

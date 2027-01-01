@@ -423,6 +423,22 @@ struct Inner {
     ack_timeout_ms: u64,
     broken: bool,
     journal_fail: bool,
+    hook: Option<Arc<dyn ReplicationHook>>,
+}
+
+#[derive(Clone, Debug)]
+pub enum ReplicatedFrame {
+    Consumer(Vec<u8>),
+    Dlq(Vec<u8>),
+}
+
+pub trait ReplicationHook: Send + Sync {
+    fn replicate<'a>(
+        &'a self,
+        frame: ReplicatedFrame,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), CoordinatorError>> + Send + 'a>,
+    >;
 }
 
 pub struct ConsumerCoordinator {
@@ -741,6 +757,24 @@ impl DlqStore {
         self.entries.push(entry.clone());
         Ok(true)
     }
+
+    fn record_replicated(&mut self, entry: &DeadLetterEntry) -> bool {
+        let key = (
+            entry.group.as_str().to_string(),
+            entry.partition.0,
+            entry.offset.0,
+        );
+        if self.keys.contains(&key) {
+            return false;
+        }
+        self.keys.insert(key);
+        self.entries.push(entry.clone());
+        true
+    }
+}
+
+pub(crate) fn encode_dlq_frame(entry: &DeadLetterEntry) -> Vec<u8> {
+    encode_frame_version(DLQ_VERSION, 1, &encode_dlq_payload(entry))
 }
 
 fn encode_dlq_payload(entry: &DeadLetterEntry) -> Vec<u8> {
@@ -1061,6 +1095,7 @@ impl ConsumerCoordinator {
             ack_timeout_ms: config.ack_timeout_ms,
             broken: false,
             journal_fail: false,
+            hook: None,
         };
         if !journal_path.exists() {
             let created = File::create(&journal_path).await?;
@@ -1293,6 +1328,17 @@ impl ConsumerCoordinator {
             return Err(
                 StorageError::Io(io::Error::other("consumer journal requires recovery")).into(),
             );
+        }
+        if let Some(hook) = inner.hook.clone() {
+            // One Raft entry per batch: all-or-nothing across followers.
+            let mut frame = Vec::new();
+            for entry in entries {
+                frame.extend_from_slice(entry);
+            }
+            hook.replicate(ReplicatedFrame::Consumer(frame.clone()))
+                .await?;
+            inner.bytes_len += frame.len() as u64;
+            return Ok(());
         }
         let mut buf = Vec::new();
         for entry in entries {
@@ -1801,6 +1847,17 @@ impl ConsumerCoordinator {
         Ok(())
     }
 
+    pub async fn retention_pins(&self) -> Vec<(PartitionId, LogOffset)> {
+        let inner = self.inner.lock().await;
+        let mut pins: Vec<(PartitionId, LogOffset)> = inner
+            .groups
+            .iter()
+            .map(|((_, partition), state)| (*partition, state.committed))
+            .collect();
+        pins.sort();
+        pins
+    }
+
     pub async fn committed_offset(
         &self,
         group: &GroupId,
@@ -1880,6 +1937,11 @@ impl ConsumerCoordinator {
     pub async fn set_journal_failure(&self, fail: bool) {
         let mut inner = self.inner.lock().await;
         inner.journal_fail = fail;
+    }
+
+    pub async fn set_replication_hook(&self, hook: Option<Arc<dyn ReplicationHook>>) {
+        let mut inner = self.inner.lock().await;
+        inner.hook = hook;
     }
 
     pub async fn set_dlq_write_failure(&self, fail: bool) {
@@ -2383,7 +2445,18 @@ impl ConsumerCoordinator {
             value: record.value.clone(),
             reason: truncate_reason(reason),
         };
-        let inserted = {
+        let inserted = if let Some(hook) = inner.hook.clone() {
+            let frame = encode_dlq_frame(&entry);
+            if let Err(error) = hook.replicate(ReplicatedFrame::Dlq(frame)).await {
+                if let Some(metrics) = &self.metrics {
+                    metrics.inc(&metrics.consumer_dlq_failures);
+                }
+                tracing::warn!(error = %error, group = %group, partition = %partition, offset = %offset, "dead-letter replication failed");
+                return Err(CoordinatorError::DlqWriteFailed);
+            }
+            let mut dlq = self.dlq.lock().await;
+            dlq.record_replicated(&entry)
+        } else {
             let mut dlq = self.dlq.lock().await;
             match dlq.append(&entry).await {
                 Ok(inserted) => inserted,
@@ -2410,6 +2483,11 @@ impl ConsumerCoordinator {
         put_u64(&mut payload, timestamp_ms);
         put_u16(&mut payload, group.as_str().len() as u16);
         payload.extend_from_slice(group.as_str().as_bytes());
+        // DLQ entry is already replicated above (or written locally);
+        // the resolution frame must replicate AFTER it so no follower
+        // can resolve an offset whose dead-letter it lacks. If this
+        // fails, the DLQ entry is orphaned-but-present (safe: at-least-once
+        // redelivery resolves it consistently on replay).
         self.append_entry(inner, encode_frame(KIND_DEAD, &payload))
             .await?;
         if inserted {
@@ -2639,6 +2717,9 @@ impl ConsumerCoordinator {
     }
 
     async fn maybe_compact(&self, inner: &mut Inner) {
+        if inner.hook.is_some() {
+            return;
+        }
         if self.config.journal_compact_bytes == 0
             || inner.bytes_len <= self.config.journal_compact_bytes
         {

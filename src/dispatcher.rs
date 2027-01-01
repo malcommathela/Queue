@@ -2,7 +2,7 @@ use crate::commit::{
     Ack, CommitConfig, CommitJournal, DurableVisibility, IngressAck, IngressMessage, JournalEntry,
 };
 use crate::frame::RawMessage;
-use crate::reorder::{Completion, CompletionEvent, ReorderBuffer, ReorderError};
+use crate::reorder::{Completion, CompletionEvent, ReorderBuffer, ReorderError, Retired};
 use crate::storage::{LogOffset, PartitionId, SegmentConfig, SegmentedLog, StorageError};
 use std::fmt;
 use std::io;
@@ -19,6 +19,7 @@ use tokio::task::JoinHandle;
 /// ONCE, and only then publishes the batch's completions. The durability
 /// ordering (append â†’ sync â†’ complete â†’ journal â†’ ack) is unchanged.
 /// Collection time is metered separately from append and sync time.
+#[allow(clippy::too_many_arguments)]
 async fn run_lane(
     mut log: SegmentedLog,
     partition: PartitionId,
@@ -27,6 +28,7 @@ async fn run_lane(
     completion_tx: mpsc::Sender<CompletionEvent>,
     metrics: Option<Arc<crate::metrics::Metrics>>,
     lane_policy: crate::batching::BatchPolicy,
+    carry_payload: bool,
 ) -> Result<LaneOutcome, StorageError> {
     let mut last_batch_size: usize = 0;
     while let Some(first) = rx.recv().await {
@@ -40,23 +42,40 @@ async fn run_lane(
         let append_t0 = metrics.as_ref().map(|_| tokio::time::Instant::now());
         let mut batch: Vec<(SequencedMessage, LogOffset)> = Vec::with_capacity(records.len());
         for record in records {
-            let position = log
-                .append(record.sequence, &record.key, &record.value)
-                .await?;
-            batch.push((record, position.offset));
+            if carry_payload {
+                // Replication mode: Raft state machine is the ONLY writer to
+                // segments/journal. Lane assigns a provisional offset only;
+                // the state machine's applied offset is authoritative and is
+                // returned via ProduceReplicator to the coordinator.
+                let provisional = LogOffset(log.end_offset().0 + batch.len() as u64);
+                batch.push((record, provisional));
+            } else {
+                let position = log
+                    .append(record.sequence, &record.key, &record.value)
+                    .await?;
+                batch.push((record, position.offset));
+            }
         }
         if let (Some(m), Some(t0)) = (&metrics, append_t0) {
             m.stage_observe(&m.lane_append_ns, &m.lane_append_samples, t0.elapsed());
             m.observe_lane_batch(batch.len());
         }
         // One sync covers every append above; completions are published only
-        // after it returns, preserving append â†’ sync â†’ complete ordering.
+        // after it returns, preserving append â sync â complete ordering.
+        // Skipped in replication mode (no local append happened).
         let sync_t0 = metrics.as_ref().map(|_| tokio::time::Instant::now());
-        log.sync_active().await?;
+        if !carry_payload {
+            log.sync_active().await?;
+        }
         if let (Some(m), Some(t0)) = (&metrics, sync_t0) {
             m.stage_observe(&m.lane_sync_ns, &m.lane_sync_samples, t0.elapsed());
         }
         for (record, offset) in batch {
+            let payload = if carry_payload {
+                Some((record.key.clone(), record.value.clone()))
+            } else {
+                None
+            };
             let event = CompletionEvent {
                 sequence: record.sequence,
                 generation: record.generation,
@@ -66,6 +85,7 @@ async fn run_lane(
                 },
                 producer: record.producer,
                 resp: record.resp,
+                payload,
             };
             completion_tx
                 .send(event)
@@ -126,7 +146,7 @@ impl From<ReorderError> for DispatchError {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct DispatcherConfig {
     pub lane_count: usize,
     pub lane_capacity: usize,
@@ -140,6 +160,40 @@ pub struct DispatcherConfig {
     /// collection wait is opt-in; see `docs/BENCHMARK.md` §1a.1).
     pub lane_batch: crate::batching::BatchPolicy,
     pub metrics: Option<Arc<crate::metrics::Metrics>>,
+    pub replication: Option<Arc<dyn ProduceReplicator>>,
+}
+
+pub struct ProduceWork {
+    pub sequence: u64,
+    pub partition: PartitionId,
+    pub offset: LogOffset,
+    pub key: Vec<u8>,
+    pub value: Vec<u8>,
+    pub producer: Option<(u16, u64)>,
+}
+
+pub trait ProduceReplicator: Send + Sync {
+    fn replicate<'a>(
+        &'a self,
+        work: ProduceWork,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<u64, StorageError>> + Send + 'a>>;
+}
+
+impl std::fmt::Debug for DispatcherConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DispatcherConfig")
+            .field("lane_count", &self.lane_count)
+            .field("lane_capacity", &self.lane_capacity)
+            .field("storage_root", &self.storage_root)
+            .field("segment_config", &self.segment_config)
+            .field("reorder_capacity", &self.reorder_capacity)
+            .field("completion_capacity", &self.completion_capacity)
+            .field("commit", &self.commit)
+            .field("lane_batch", &self.lane_batch)
+            .field("metrics", &self.metrics)
+            .field("replication", &self.replication.is_some())
+            .finish()
+    }
 }
 
 impl Default for DispatcherConfig {
@@ -154,6 +208,7 @@ impl Default for DispatcherConfig {
             commit: CommitConfig::default(),
             lane_batch: crate::batching::BatchPolicy::default(),
             metrics: None,
+            replication: None,
         }
     }
 }
@@ -214,6 +269,7 @@ impl HealthState {
 pub struct PipelineHealth {
     state: std::sync::atomic::AtomicU8,
     notify: Notify,
+    health_gate: std::sync::Mutex<Option<Arc<crate::cluster::ClusterHealthGate>>>,
 }
 
 impl Default for PipelineHealth {
@@ -221,6 +277,7 @@ impl Default for PipelineHealth {
         Self {
             state: std::sync::atomic::AtomicU8::new(HealthState::Starting.as_u8()),
             notify: Notify::new(),
+            health_gate: std::sync::Mutex::new(None),
         }
     }
 }
@@ -250,6 +307,40 @@ impl PipelineHealth {
             .store(HealthState::Unhealthy.as_u8(), Ordering::SeqCst);
         self.notify.notify_waiters();
     }
+    pub fn apply_health_gate(&self, gate: Arc<crate::cluster::ClusterHealthGate>) {
+        *self.health_gate.lock().unwrap() = Some(gate);
+    }
+
+    pub fn health_gate_ready(&self) -> bool {
+        match self.health_gate.lock().unwrap().as_ref() {
+            None => true,
+            Some(gate) => gate.ready(),
+        }
+    }
+
+    pub fn set_leader_ready(&self, ready: bool) {
+        let target = if ready {
+            HealthState::Ready.as_u8()
+        } else {
+            HealthState::Starting.as_u8()
+        };
+        let mut current = self.state.load(Ordering::SeqCst);
+        loop {
+            if current == HealthState::Unhealthy.as_u8()
+                || current == HealthState::Stopped.as_u8()
+                || current == target
+            {
+                return;
+            }
+            match self
+                .state
+                .compare_exchange(current, target, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return,
+                Err(actual) => current = actual,
+            }
+        }
+    }
     pub fn mark_stopped(&self) {
         let mut current = self.state.load(Ordering::SeqCst);
         loop {
@@ -274,7 +365,7 @@ impl PipelineHealth {
         !self.is_failed()
     }
     pub fn is_ready(&self) -> bool {
-        self.state() == HealthState::Ready
+        self.state() == HealthState::Ready && self.health_gate_ready()
     }
     pub fn is_live(&self) -> bool {
         matches!(self.state(), HealthState::Starting | HealthState::Ready)
@@ -366,6 +457,33 @@ async fn supervise(
 
 /// Test-only access to the batch collector (it is otherwise crate-private
 /// coordinator machinery).
+async fn replicate_retired(
+    replication: &Arc<dyn ProduceReplicator>,
+    retired: &[Retired],
+) -> Result<(), DispatchError> {
+    for one in retired {
+        let (key, value) = one.payload.clone().ok_or_else(|| {
+            StorageError::Io(std::io::Error::other("replication payload missing"))
+        })?;
+        let replicated = replication
+            .replicate(ProduceWork {
+                sequence: one.sequence,
+                partition: one.completion.partition,
+                offset: LogOffset(one.completion.visible_end.0.saturating_sub(1)),
+                key,
+                value,
+                producer: one.producer,
+            })
+            .await?;
+        if replicated != one.sequence {
+            return Err(
+                StorageError::Io(std::io::Error::other("replicated sequence mismatch")).into(),
+            );
+        }
+    }
+    Ok(())
+}
+
 #[doc(hidden)]
 pub async fn collect_commit_batch_for_test(
     config: &CommitConfig,
@@ -515,6 +633,7 @@ pub fn spawn_dispatcher_v2_supervised(
                         lane_completion_tx,
                         config.metrics.clone(),
                         config.lane_batch,
+                        config.replication.is_some(),
                     ));
                 lane_handles.push(lane_handle);
             }
@@ -524,6 +643,7 @@ pub fn spawn_dispatcher_v2_supervised(
             let coordinator_visibility = visibility.clone();
             let coordinator_metrics = config.metrics.clone();
             let coordinator_dedup = dedup.clone();
+            let coordinator_replication = config.replication.clone();
             let commit_config = config.commit;
             let coordinator_handle = tokio::spawn(async move {
                 let mut retired_total: u64 = 0;
@@ -560,21 +680,30 @@ pub fn spawn_dispatcher_v2_supervised(
                         retired_now.push(one);
                     }
                     if !retired_now.is_empty() {
-                        // 1) durable commit of the records themselves
-                        let entries: Vec<_> = retired_now.iter().map(JournalEntry::from).collect();
-                        let jt0 = coordinator_metrics
-                            .as_ref()
-                            .map(|_| tokio::time::Instant::now());
-                        let (write_ns, sync_ns) = journal.append_batch_timed(&entries).await?;
-                        if let Some(m) = &coordinator_metrics {
-                            let _ = jt0;
-                            m.stage_observe(
-                                &m.journal_append_ns,
-                                &m.journal_append_samples,
-                                write_ns,
-                            );
-                            m.stage_observe(&m.journal_sync_ns, &m.journal_sync_samples, sync_ns);
-                            m.observe_journal_batch(retired_now.len());
+                        if let Some(replication) = &coordinator_replication {
+                            replicate_retired(replication, &retired_now).await?;
+                        } else {
+                            // 1) durable commit of the records themselves
+                            let entries: Vec<_> =
+                                retired_now.iter().map(JournalEntry::from).collect();
+                            let jt0 = coordinator_metrics
+                                .as_ref()
+                                .map(|_| tokio::time::Instant::now());
+                            let (write_ns, sync_ns) = journal.append_batch_timed(&entries).await?;
+                            if let Some(m) = &coordinator_metrics {
+                                let _ = jt0;
+                                m.stage_observe(
+                                    &m.journal_append_ns,
+                                    &m.journal_append_samples,
+                                    write_ns,
+                                );
+                                m.stage_observe(
+                                    &m.journal_sync_ns,
+                                    &m.journal_sync_samples,
+                                    sync_ns,
+                                );
+                                m.observe_journal_batch(retired_now.len());
+                            }
                         }
                         // 2) Issue #15: dedup mappings are IN the journal
                         // entries above — the single journal sync already
@@ -620,8 +749,12 @@ pub fn spawn_dispatcher_v2_supervised(
                         guard.retire_next()
                     };
                     let Some(one) = next else { break };
-                    let entry = JournalEntry::from(&one);
-                    journal.append_batch(std::slice::from_ref(&entry)).await?;
+                    if let Some(replication) = &coordinator_replication {
+                        replicate_retired(replication, std::slice::from_ref(&one)).await?;
+                    } else {
+                        let entry = JournalEntry::from(&one);
+                        journal.append_batch(std::slice::from_ref(&entry)).await?;
+                    }
                     if let Some((pid, pseq)) = one.producer {
                         coordinator_dedup
                             .lock()
@@ -654,7 +787,9 @@ pub fn spawn_dispatcher_v2_supervised(
                 ))
                 .into());
             }
-            health.mark_ready();
+            if health.health_gate_ready() {
+                health.mark_ready();
+            }
             let mut first_error: Option<DispatchError> = None;
             let mut sequence = start_sequence;
             let mut ingress_rx = ingress_rx;
@@ -830,6 +965,7 @@ fn spawn_pipeline(
                         lane_completion_tx,
                         config.metrics.clone(),
                         config.lane_batch,
+                        config.replication.is_some(),
                     ));
                 lane_handles.push(lane_handle);
             }
@@ -838,6 +974,7 @@ fn spawn_pipeline(
             let coordinator_notify = retire_notify.clone();
             let coordinator_visibility = visibility.clone();
             let coordinator_metrics = config.metrics.clone();
+            let coordinator_replication = config.replication.clone();
             let commit_config = config.commit;
             let coordinator_handle = tokio::spawn(async move {
                 let mut retired_total: u64 = 0;
@@ -875,20 +1012,29 @@ fn spawn_pipeline(
                         retired_now.push(one);
                     }
                     if !retired_now.is_empty() {
-                        let entries: Vec<_> = retired_now.iter().map(JournalEntry::from).collect();
-                        let jt0 = coordinator_metrics
-                            .as_ref()
-                            .map(|_| tokio::time::Instant::now());
-                        let (write_ns, sync_ns) = journal.append_batch_timed(&entries).await?;
-                        if let Some(m) = &coordinator_metrics {
-                            let _ = jt0;
-                            m.stage_observe(
-                                &m.journal_append_ns,
-                                &m.journal_append_samples,
-                                write_ns,
-                            );
-                            m.stage_observe(&m.journal_sync_ns, &m.journal_sync_samples, sync_ns);
-                            m.observe_journal_batch(retired_now.len());
+                        if let Some(replication) = &coordinator_replication {
+                            replicate_retired(replication, &retired_now).await?;
+                        } else {
+                            let entries: Vec<_> =
+                                retired_now.iter().map(JournalEntry::from).collect();
+                            let jt0 = coordinator_metrics
+                                .as_ref()
+                                .map(|_| tokio::time::Instant::now());
+                            let (write_ns, sync_ns) = journal.append_batch_timed(&entries).await?;
+                            if let Some(m) = &coordinator_metrics {
+                                let _ = jt0;
+                                m.stage_observe(
+                                    &m.journal_append_ns,
+                                    &m.journal_append_samples,
+                                    write_ns,
+                                );
+                                m.stage_observe(
+                                    &m.journal_sync_ns,
+                                    &m.journal_sync_samples,
+                                    sync_ns,
+                                );
+                                m.observe_journal_batch(retired_now.len());
+                            }
                         }
                         if let Some(metrics) = &coordinator_metrics {
                             metrics.inc(&metrics.journal_batches);
@@ -925,8 +1071,12 @@ fn spawn_pipeline(
                         guard.retire_next()
                     };
                     let Some(one) = next else { break };
-                    let entry = JournalEntry::from(&one);
-                    journal.append_batch(std::slice::from_ref(&entry)).await?;
+                    if let Some(replication) = &coordinator_replication {
+                        replicate_retired(replication, std::slice::from_ref(&one)).await?;
+                    } else {
+                        let entry = JournalEntry::from(&one);
+                        journal.append_batch(std::slice::from_ref(&entry)).await?;
+                    }
                     if let Some(metrics) = &coordinator_metrics {
                         metrics.inc(&metrics.journal_batches);
                         metrics.inc(&metrics.records_retired);

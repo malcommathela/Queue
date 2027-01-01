@@ -164,6 +164,7 @@ async fn corrupt_midfile_v2_entry_is_fatal() {
 
 fn dispatcher_config(root: PathBuf, metrics: Option<Arc<Metrics>>) -> DispatcherConfig {
     DispatcherConfig {
+        replication: None,
         storage_root: root,
         lane_count: 2,
         lane_capacity: 64,

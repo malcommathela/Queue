@@ -257,6 +257,7 @@ async fn dispatcher_reaches_ready_then_stopped_on_clean_drain() {
     let handle = spawn_dispatcher_v2_supervised(
         ingress_rx,
         DispatcherConfig {
+            replication: None,
             storage_root: root.clone(),
             lane_count: 1,
             lane_capacity: 4,

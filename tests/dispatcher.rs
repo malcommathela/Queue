@@ -56,6 +56,7 @@ fn zero_lanes_rejected() {
     assert!(spawn_dispatcher(
         rx,
         DispatcherConfig {
+            replication: None,
             lane_count: 0,
             lane_capacity: 1,
             storage_root: root.clone(),
@@ -73,6 +74,7 @@ fn zero_lanes_rejected() {
     assert!(spawn_dispatcher(
         rx,
         DispatcherConfig {
+            replication: None,
             lane_count: 1,
             lane_capacity: 0,
             storage_root: root,
@@ -96,6 +98,7 @@ async fn sequences_are_contiguous_and_per_key_order_preserved_in_storage() {
     let handle = spawn_dispatcher(
         rx,
         DispatcherConfig {
+            replication: None,
             lane_count: 4,
             lane_capacity: 8,
             storage_root: root.clone(),
@@ -174,6 +177,7 @@ async fn sequences_are_contiguous_and_per_key_order_preserved_in_storage() {
 
 fn test_config(root: PathBuf) -> DispatcherConfig {
     DispatcherConfig {
+        replication: None,
         lane_count: 4,
         lane_capacity: 8,
         storage_root: root,

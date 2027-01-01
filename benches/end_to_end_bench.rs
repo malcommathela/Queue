@@ -39,6 +39,7 @@ async fn run_once() -> (Duration, Vec<Duration>) {
     let (ingress_tx, ingress_rx) = mpsc::channel(4096);
     let (ack_tx, mut ack_rx) = mpsc::channel::<Ack>(4096);
     let config = DispatcherConfig {
+        replication: None,
         storage_root: root.clone(),
         lane_count: 4,
         lane_capacity: 256,

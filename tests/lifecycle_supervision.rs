@@ -36,6 +36,7 @@ fn temp_root(name: &str) -> PathBuf {
 
 fn small_config(root: PathBuf) -> DispatcherConfig {
     DispatcherConfig {
+        replication: None,
         storage_root: root,
         lane_count: 1,
         lane_capacity: 4,
@@ -117,6 +118,7 @@ async fn unhealthy_pipeline_refuses_produce_with_error_ack() {
     let (ingress_tx, _ingress_rx) = mpsc::channel::<IngressMessage>(4);
     let config = ServerConfig {
         v2: Some(V2Broker {
+            cluster: None,
             ingress_tx,
             storage_root: root.clone(),
             segment_config: SegmentConfig::default(),
@@ -403,6 +405,7 @@ async fn ctrlc_style_shutdown_joins_active_idle_handlers() {
     let config = ServerConfig {
         metrics: Some(metrics.clone()),
         v2: Some(V2Broker {
+            cluster: None,
             ingress_tx,
             storage_root: root.clone(),
             segment_config: SegmentConfig::default(),

@@ -491,6 +491,7 @@ async fn partition_count_change_on_existing_data_fails_closed() {
     let root = temp_root("partition-count");
     let (ingress_tx, ingress_rx) = mpsc::channel::<IngressMessage>(8);
     let config1 = DispatcherConfig {
+        replication: None,
         storage_root: root.clone(),
         lane_count: 1,
         lane_capacity: 4,
@@ -506,6 +507,7 @@ async fn partition_count_change_on_existing_data_fails_closed() {
 
     let (_tx2, ingress_rx2) = mpsc::channel::<IngressMessage>(8);
     let config2 = DispatcherConfig {
+        replication: None,
         storage_root: root.clone(),
         lane_count: 2,
         lane_capacity: 4,
@@ -534,6 +536,7 @@ async fn group_protocol_over_tcp_assigns_and_fences() {
     let mut dispatcher = spawn_dispatcher_v2(
         ingress_rx,
         DispatcherConfig {
+            replication: None,
             storage_root: root.clone(),
             lane_count: 1,
             lane_capacity: 8,
@@ -567,6 +570,7 @@ async fn group_protocol_over_tcp_assigns_and_fences() {
         legacy_tx,
         ServerConfig {
             v2: Some(V2Broker {
+                cluster: None,
                 ingress_tx,
                 storage_root: root.clone(),
                 segment_config: seg_config(),

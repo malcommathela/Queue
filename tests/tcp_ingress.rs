@@ -333,6 +333,7 @@ async fn concurrent_clients_preserve_per_key_order_and_contiguous_sequences() {
     let pipeline = FullPipeline::start(
         256,
         DispatcherConfig {
+            replication: None,
             lane_count: 4,
             lane_capacity: 64,
             storage_root: PathBuf::from("unused-overwritten-by-start"),

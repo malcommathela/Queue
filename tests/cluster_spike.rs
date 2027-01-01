@@ -71,6 +71,7 @@ async fn three_node_cluster_replicates_and_fails_over() {
                 root: root.clone(),
                 segment_config: seg_config(),
                 partition_count: 1,
+                consumer_config: Default::default(),
             },
             Arc::new(DurableVisibility::new()),
             idx == 0,
@@ -83,7 +84,7 @@ async fn three_node_cluster_replicates_and_fails_over() {
         &nodes
             .iter()
             .enumerate()
-            .map(|(i, n)| (i as u64 + 1, n))
+            .map(|(i, n)| (i as u64 + 1, &**n))
             .collect::<Vec<_>>(),
     )
     .await;
@@ -144,14 +145,15 @@ async fn three_node_cluster_replicates_and_fails_over() {
         assert_eq!(node.replicated_visible_end(PartitionId(0)).await, 2);
     }
 
-    let mut nodes: Vec<Option<qune::cluster::ClusterNode>> = nodes.into_iter().map(Some).collect();
-    let mut dead = nodes[(leader_id - 1) as usize].take().unwrap();
+    let mut nodes: Vec<Option<Arc<qune::cluster::ClusterNode>>> =
+        nodes.into_iter().map(Some).collect();
+    let dead = nodes[(leader_id - 1) as usize].take().unwrap();
     dead.shutdown().await;
 
     let remaining: Vec<usize> = (0..3).filter(|i| nodes[*i].is_some()).collect();
     let refs: Vec<(u64, &qune::cluster::ClusterNode)> = remaining
         .iter()
-        .map(|i| (*i as u64 + 1, nodes[*i].as_ref().unwrap()))
+        .map(|i| (*i as u64 + 1, &**nodes[*i].as_ref().unwrap()))
         .collect();
     let new_leader_id = wait_leader(&refs).await;
     let new_leader_idx = remaining

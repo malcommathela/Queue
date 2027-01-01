@@ -168,6 +168,7 @@ async fn start_broker(
         }
     });
     let config = DispatcherConfig {
+        replication: None,
         storage_root: root.to_path_buf(),
         lane_count: 4,
         lane_capacity: 256,
@@ -201,6 +202,7 @@ async fn start_broker(
     let (shutdown, shutdown_rx) = watch::channel(false);
     let server_config = ServerConfig {
         v2: Some(V2Broker {
+            cluster: None,
             ingress_tx,
             health: Some(health),
             storage_root: root.to_path_buf(),

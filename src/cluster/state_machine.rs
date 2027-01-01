@@ -123,7 +123,7 @@ impl SmInner {
 
     async fn persist_applied(&mut self) -> Result<(), io::Error> {
         let meta = AppliedMeta {
-            last_log_id: self.applied.clone(),
+            last_log_id: self.applied,
             membership: self.membership.clone(),
             consumer_len: self.consumer_len,
             dlq_len: self.dlq_len,
@@ -159,6 +159,17 @@ impl SmInner {
             let partition = PartitionId(lane as u32);
             let dir = partition.path_in(&self.root);
             let checkpoint = dir.join(SEQUENCE_CHECKPOINT_FILE);
+            let manifest = dir.join(crate::storage::RETENTION_MANIFEST_FILE);
+            if manifest.exists() {
+                files.push((
+                    format!(
+                        "{}/{}",
+                        partition.dir_name(),
+                        crate::storage::RETENTION_MANIFEST_FILE
+                    ),
+                    tokio::fs::read(&manifest).await.unwrap_or_default(),
+                ));
+            }
             if checkpoint.exists() {
                 files.push((
                     format!("{}/{}", partition.dir_name(), SEQUENCE_CHECKPOINT_FILE),
@@ -178,14 +189,29 @@ impl SmInner {
             }
         }
         Ok(SnapshotBundle {
-            last_log_id: self.applied.clone(),
+            last_log_id: self.applied,
             last_membership: self.membership.clone(),
             files,
         })
     }
 
     async fn install_bundle(&mut self, bundle: SnapshotBundle) -> Result<(), io::Error> {
-        self.logs.clear();
+        drop(self.logs.drain().collect::<Vec<_>>());
+        for lane in 0..self.partition_count {
+            let partition = PartitionId(lane as u32);
+            let dir = partition.path_in(&self.root);
+            if dir.exists() {
+                if let Ok(entries) = tokio::fs::read_dir(&dir).await {
+                    let mut entries = entries;
+                    while let Ok(Some(entry)) = entries.next_entry().await {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        if name.ends_with(".seg") {
+                            let _ = tokio::fs::remove_file(entry.path()).await;
+                        }
+                    }
+                }
+            }
+        }
         for (rel, bytes) in &bundle.files {
             let destination = self.root.join(rel);
             if let Some(parent) = destination.parent() {
@@ -202,7 +228,7 @@ impl SmInner {
         .await
         .map_err(io::Error::other)?;
         *self = fresh;
-        self.applied = bundle.last_log_id.clone();
+        self.applied = bundle.last_log_id;
         self.membership = bundle.last_membership.clone();
         self.persist_applied().await?;
         Ok(())
@@ -332,7 +358,7 @@ impl RaftSnapshotBuilder<QuneTypeConfig> for QuneSnapshotBuilder {
         let mut inner = self.inner.lock().await;
         let bundle = inner.snapshot_bundle().await?;
         let meta = SnapshotMeta {
-            last_log_id: bundle.last_log_id.clone(),
+            last_log_id: bundle.last_log_id,
             last_membership: bundle.last_membership.clone(),
         };
         let data = serde_json::to_vec(&bundle).map_err(io::Error::other)?;
@@ -357,7 +383,7 @@ impl RaftStateMachine<QuneTypeConfig> for QuneStateMachine {
         io::Error,
     > {
         let inner = self.inner.lock().await;
-        Ok((inner.applied.clone(), inner.membership.clone()))
+        Ok((inner.applied, inner.membership.clone()))
     }
 
     async fn apply<Strm>(&mut self, entries: Strm) -> Result<(), io::Error>
@@ -390,11 +416,11 @@ impl RaftStateMachine<QuneTypeConfig> for QuneStateMachine {
         let mut consumer_touched = false;
         let mut dlq_touched = false;
         for (entry, responder) in items {
-            let log_id = entry.log_id.clone();
+            let log_id = entry.log_id;
             let response = match entry.payload {
                 EntryPayload::Blank => PendingResponse::Ok,
                 EntryPayload::Membership(membership) => {
-                    inner.membership = StoredMembership::new(Some(log_id.clone()), membership);
+                    inner.membership = StoredMembership::new(Some(log_id), membership);
                     PendingResponse::Ok
                 }
                 EntryPayload::Normal(ReplRequest::Produce {
@@ -561,7 +587,7 @@ impl RaftStateMachine<QuneTypeConfig> for QuneStateMachine {
         }
         let bundle = inner.snapshot_bundle().await?;
         let meta = SnapshotMeta {
-            last_log_id: bundle.last_log_id.clone(),
+            last_log_id: bundle.last_log_id,
             last_membership: bundle.last_membership.clone(),
         };
         let data = serde_json::to_vec(&bundle).map_err(io::Error::other)?;

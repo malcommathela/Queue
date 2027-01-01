@@ -1,7 +1,6 @@
 # Replication and distributed coordination — consistency contract (Issue #28)
 
-Status: **design + tested pure core only. No replication is implemented
-and no multi-broker support is claimed.** This document replaces the
+Status: **implemented (see \u00a77). Single-node default unchanged; cluster mode opt-in.** This document replaces the
 earlier preliminary sketch. It records (1) what the current code actually
 does at every durable boundary, (2) the contract a replication design
 must satisfy, (3) the evaluated options, and (4) the prerequisite work
@@ -305,3 +304,43 @@ gated on the same harness.
   of the election and reconciliation rules.
 - Current single-node behaviour, formats, and protocols are unchanged
   by this document and the pure core.
+
+## 7. Implemented system (issues #30-#33)
+
+OpenRaft 0.10.2 is the consensus engine. `src/replication.rs` remains a
+test oracle only and is not on any production path.
+
+**Runner (opt-in, single-node default unchanged):**
+```
+QUNE_CLUSTER_PEERS=1=127.0.0.1:7001,2=127.0.0.1:7002,3=127.0.0.1:7003 \
+QUNE_CLUSTER_NODE_ID=1 QUNE_CLUSTER_INITIALIZE=1 \
+qune 127.0.0.1:7878 /data/node1
+```
+Static voter set only (odd count >= 3, this node's id must be present);
+`QUNE_CLUSTER_INITIALIZE=1` on exactly one node for first boot.
+
+**Write path:** dispatcher lane assigns sequence/provisional offset ->
+coordinator proposes payload to Raft -> state machine appends segment,
+syncs, appends+syncs commit journal, advances visibility, persists
+applied meta -> only then producer ACK. The lane does **not** append
+locally in cluster mode (no double-write). Consumer transitions are one
+Raft entry per coordinator batch (atomic across replicas); DLQ entry
+replicates strictly before its resolution frame. Retention in cluster
+mode clamps to the replicated applied end and refuses to run without
+quorum.
+
+**Failure model proved by tests:** in-process 3-node Raft
+(`tests/cluster_spike.rs`: replication, dedup, leader failover) and
+real-process harness (`tests/multi_process_harness.rs` +
+`tests/cluster_failures.rs`: start, leader kill/restart, repeated
+leader failure, minority-partition produce refusal).
+
+**Limitations:** static membership (no joint consensus / add-node);
+followers do not serve reads (leader-only serving; other nodes refuse
+consumer ops via `broker_coordinator` returning `None`); partition
+count fixed at startup; snapshot transfer implemented in the state
+machine and triggered automatically (`LogsSinceLast(1000)`), retention
+manifests included in snapshots; no TLS/auth on Raft RPC (trusted
+network assumed); performance: each produce pays one Raft round-trip +
+majority sync, overt overhead vs single-node is expected and must be
+measured per deployment (see docs/BENCHMARK.md patterns).

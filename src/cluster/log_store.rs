@@ -56,7 +56,7 @@ async fn write_atomic_bytes(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), 
             .truncate(true)
             .open(&tmp)
             .await?;
-        file.write_all(&bytes).await?;
+        file.write_all(bytes).await?;
         file.sync_all().await?;
     }
     tokio::fs::rename(&tmp, dir.join(name)).await?;
@@ -165,12 +165,12 @@ impl RaftLogStorage<QuneTypeConfig> for FileLogStore {
     async fn get_log_state(&mut self) -> Result<LogState<QuneTypeConfig>, io::Error> {
         let inner = self.inner.lock().await;
         Ok(LogState {
-            last_purged_log_id: inner.purged.clone(),
+            last_purged_log_id: inner.purged,
             last_log_id: inner
                 .entries
                 .last()
-                .map(|e| e.log_id.clone())
-                .or_else(|| inner.purged.clone()),
+                .map(|e| e.log_id)
+                .or_else(|| inner.purged),
         })
     }
 
@@ -183,7 +183,7 @@ impl RaftLogStorage<QuneTypeConfig> for FileLogStore {
     async fn save_vote(&mut self, vote: &VoteOf<QuneTypeConfig>) -> Result<(), io::Error> {
         let dir = {
             let mut inner = self.inner.lock().await;
-            inner.vote = Some(vote.clone());
+            inner.vote = Some(*vote);
             inner.dir.clone()
         };
         let bytes = serde_json::to_vec(vote).map_err(io::Error::other)?;
@@ -196,7 +196,7 @@ impl RaftLogStorage<QuneTypeConfig> for FileLogStore {
     ) -> Result<(), io::Error> {
         let dir = {
             let mut inner = self.inner.lock().await;
-            inner.committed = committed.clone();
+            inner.committed = committed;
             inner.dir.clone()
         };
         let bytes = serde_json::to_vec(&committed).map_err(io::Error::other)?;
@@ -204,7 +204,7 @@ impl RaftLogStorage<QuneTypeConfig> for FileLogStore {
     }
 
     async fn read_committed(&mut self) -> Result<Option<LogIdOf<QuneTypeConfig>>, io::Error> {
-        Ok(self.inner.lock().await.committed.clone())
+        Ok(self.inner.lock().await.committed)
     }
 
     async fn append<I>(
@@ -332,7 +332,7 @@ impl RaftLogReader<QuneTypeConfig> for FileLogReader {
     }
 
     async fn read_vote(&mut self) -> Result<Option<VoteOf<QuneTypeConfig>>, io::Error> {
-        Ok(self.inner.lock().await.vote.clone())
+        Ok(self.inner.lock().await.vote)
     }
 }
 

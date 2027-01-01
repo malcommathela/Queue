@@ -97,6 +97,36 @@ impl ReplRequest {
 
 pub type QuneRaft = openraft::Raft<QuneTypeConfig, state_machine::QuneStateMachine>;
 
+#[derive(Debug)]
+pub struct ClusterHealthGate {
+    node_id: u64,
+    raft: QuneRaft,
+    voters: usize,
+}
+
+impl ClusterHealthGate {
+    pub fn new(node_id: u64, raft: QuneRaft, voters: usize) -> Self {
+        Self {
+            node_id,
+            raft,
+            voters,
+        }
+    }
+    pub fn ready(&self) -> bool {
+        if self.voters <= 1 {
+            return true;
+        }
+        let m = self.raft.metrics().borrow_watched().clone();
+        if m.current_leader != Some(self.node_id) {
+            return false;
+        }
+        match m.last_quorum_acked {
+            Some(at) => at.elapsed() < Duration::from_secs(3),
+            None => false,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ClusterConfig {
     pub node_id: u64,
@@ -105,6 +135,7 @@ pub struct ClusterConfig {
     pub root: PathBuf,
     pub segment_config: SegmentConfig,
     pub partition_count: usize,
+    pub consumer_config: crate::consumer_coordinator::ConsumerConfig,
 }
 
 pub struct ClusterNode {
@@ -112,6 +143,15 @@ pub struct ClusterNode {
     pub state_machine: state_machine::QuneStateMachine,
     pub config: ClusterConfig,
     rpc_task: tokio::task::JoinHandle<()>,
+    coordinator_holder: tokio::sync::RwLock<
+        Option<(
+            Option<u64>,
+            Arc<crate::consumer_coordinator::ConsumerCoordinator>,
+        )>,
+    >,
+    visibility_dyn: Arc<dyn crate::consumer::VisibilityBoundary>,
+    #[allow(dead_code)]
+    health: Option<Arc<crate::dispatcher::PipelineHealth>>,
 }
 
 impl ClusterNode {
@@ -121,6 +161,31 @@ impl ClusterNode {
 
     pub fn leader_id(&self) -> Option<u64> {
         self.raft.metrics().borrow_watched().current_leader
+    }
+
+    pub fn attach_health(&self, health: Arc<crate::dispatcher::PipelineHealth>) {
+        let node_id = self.config.node_id;
+        let raft = self.raft.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(200));
+            loop {
+                interval.tick().await;
+                let ready = {
+                    let m = raft.metrics().borrow_watched().clone();
+                    let leader = m.current_leader == Some(node_id);
+                    let quorum = match m.last_quorum_acked {
+                        Some(at) => at.elapsed() < std::time::Duration::from_secs(3),
+                        None => false,
+                    };
+                    leader && quorum
+                };
+                if ready {
+                    health.set_leader_ready(true);
+                } else {
+                    health.set_leader_ready(false);
+                }
+            }
+        });
     }
 
     pub async fn propose(&self, request: ReplRequest) -> Result<ReplResponse, String> {
@@ -153,9 +218,102 @@ impl ClusterNode {
         self.state_machine.applied_watermark().await
     }
 
-    pub async fn shutdown(&mut self) {
+    pub async fn shutdown(&self) {
         self.rpc_task.abort();
         let _ = self.raft.shutdown().await;
+    }
+
+    pub async fn coordinator(
+        self: &Arc<Self>,
+    ) -> Option<Arc<crate::consumer_coordinator::ConsumerCoordinator>> {
+        if !self.is_leader() {
+            return None;
+        }
+        let leader = self.leader_id();
+        {
+            let holder = self.coordinator_holder.read().await;
+            if let Some((loaded_leader, coordinator)) = holder.as_ref() {
+                if *loaded_leader == leader {
+                    return Some(coordinator.clone());
+                }
+            }
+        }
+        let coordinator = crate::consumer_coordinator::ConsumerCoordinator::open(
+            &self.config.root,
+            self.config.segment_config,
+            self.visibility_dyn.clone(),
+            self.config.consumer_config,
+            Arc::new(crate::consumer_coordinator::SystemClock),
+            None,
+        )
+        .await
+        .ok()?;
+        let coordinator = Arc::new(coordinator);
+        let hook: Arc<dyn crate::consumer_coordinator::ReplicationHook> = self.clone();
+        coordinator.set_replication_hook(Some(hook)).await;
+        let mut holder = self.coordinator_holder.write().await;
+        *holder = Some((leader, coordinator.clone()));
+        Some(coordinator)
+    }
+}
+
+impl crate::consumer_coordinator::ReplicationHook for ClusterNode {
+    fn replicate<'a>(
+        &'a self,
+        frame: crate::consumer_coordinator::ReplicatedFrame,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<(), crate::consumer_coordinator::CoordinatorError>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            let request = match frame {
+                crate::consumer_coordinator::ReplicatedFrame::Consumer(bytes) => {
+                    ReplRequest::Consumer { frame: bytes }
+                }
+                crate::consumer_coordinator::ReplicatedFrame::Dlq(bytes) => {
+                    ReplRequest::Dlq { frame: bytes }
+                }
+            };
+            self.propose(request).await.map(|_| ()).map_err(|e| {
+                crate::consumer_coordinator::CoordinatorError::Storage(
+                    crate::storage::StorageError::Io(std::io::Error::other(e)),
+                )
+            })
+        })
+    }
+}
+
+impl crate::dispatcher::ProduceReplicator for ClusterNode {
+    fn replicate<'a>(
+        &'a self,
+        work: crate::dispatcher::ProduceWork,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<u64, crate::storage::StorageError>> + Send + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            let request = ReplRequest::produce(
+                crate::storage::PartitionId(work.partition.0),
+                work.key,
+                work.value,
+                work.producer,
+            );
+            let response = self
+                .propose(request)
+                .await
+                .map_err(|e| crate::storage::StorageError::Io(std::io::Error::other(e)))?;
+            match response {
+                ReplResponse::Produce { sequence, .. } => Ok(sequence),
+                ReplResponse::Ok => Err(crate::storage::StorageError::Io(std::io::Error::other(
+                    "unexpected replication response",
+                ))),
+            }
+        })
     }
 }
 
@@ -163,7 +321,26 @@ pub async fn start_cluster_node(
     config: ClusterConfig,
     visibility: Arc<crate::commit::DurableVisibility>,
     initialize: bool,
-) -> Result<ClusterNode, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<Arc<ClusterNode>, Box<dyn std::error::Error + Send + Sync>> {
+    if config.node_id == 0 {
+        return Err(Box::new(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cluster node_id must be non-zero",
+        )));
+    }
+    if !config.peers.contains_key(&config.node_id) {
+        return Err(Box::new(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cluster peers must contain node_id with its rpc address",
+        )));
+    }
+    if config.peers.len() > 1 && config.peers.len().is_multiple_of(2) {
+        return Err(Box::new(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cluster voter count must be odd (3 recommended)",
+        )));
+    }
+    let visibility_dyn: Arc<dyn VisibilityBoundary> = visibility.clone();
     let state_machine = state_machine::QuneStateMachine::open(
         &config.root,
         config.segment_config,
@@ -177,6 +354,8 @@ pub async fn start_cluster_node(
         heartbeat_interval: 500,
         election_timeout_min: 1200,
         election_timeout_max: 2400,
+        snapshot_policy: openraft::SnapshotPolicy::LogsSinceLast(1000),
+        max_in_snapshot_log_to_keep: 100,
         ..Default::default()
     });
     let raft = QuneRaft::new(
@@ -199,12 +378,15 @@ pub async fn start_cluster_node(
             .await
             .map_err(|e| io::Error::other(e.to_string()))?;
     }
-    Ok(ClusterNode {
+    Ok(Arc::new(ClusterNode {
         raft,
         state_machine,
         config,
         rpc_task,
-    })
+        coordinator_holder: tokio::sync::RwLock::new(None),
+        visibility_dyn,
+        health: None,
+    }))
 }
 
 pub fn visibility_arc(
