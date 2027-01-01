@@ -113,6 +113,10 @@ pub enum StorageError {
         delivered_through: LogOffset,
     },
     SequenceExhausted,
+    PartitionCountChanged {
+        existing: usize,
+        requested: usize,
+    },
 }
 
 impl fmt::Display for StorageError {
@@ -166,6 +170,13 @@ impl fmt::Display for StorageError {
                 write!(f, "cannot commit offset {attempted} beyond delivered records through {delivered_through}")
             }
             Self::SequenceExhausted => write!(f, "global producer sequence exhausted"),
+            Self::PartitionCountChanged {
+                existing,
+                requested,
+            } => write!(
+                f,
+                "partition count changed from {existing} to {requested}; changing partition count on existing data requires the documented migration procedure"
+            ),
         }
     }
 }
@@ -371,6 +382,71 @@ pub async fn reconcile_retention_manifest(dir: &Path) -> Result<RetentionManifes
         }
     }
     Ok(manifest)
+}
+
+pub const PARTITION_COUNT_FILE: &str = "partition-count.meta";
+const PARTITION_COUNT_VERSION: u8 = 1;
+
+pub async fn load_or_init_partition_count(
+    root: &Path,
+    lane_count: usize,
+) -> Result<usize, StorageError> {
+    if lane_count == 0 {
+        return Err(StorageError::InvalidConfig("lane_count must be non-zero"));
+    }
+    tokio::fs::create_dir_all(root).await?;
+    let path = root.join(PARTITION_COUNT_FILE);
+    let requested = lane_count as u32;
+    if path.exists() {
+        let bytes = tokio::fs::read(&path).await?;
+        if bytes.len() != 9 || bytes[0] != PARTITION_COUNT_VERSION {
+            return Err(StorageError::Corruption {
+                path,
+                byte_offset: 0,
+                reason: "partition count metadata invalid",
+            });
+        }
+        let stored_crc = u32::from_be_bytes(bytes[5..9].try_into().unwrap());
+        if crc32(&bytes[..5]) != stored_crc {
+            return Err(StorageError::Corruption {
+                path,
+                byte_offset: 0,
+                reason: "partition count metadata crc32 mismatch",
+            });
+        }
+        let existing = u32::from_be_bytes(bytes[1..5].try_into().unwrap()) as usize;
+        if existing != lane_count {
+            return Err(StorageError::PartitionCountChanged {
+                existing,
+                requested: lane_count,
+            });
+        }
+        return Ok(existing);
+    }
+    let mut bytes = Vec::with_capacity(9);
+    bytes.push(PARTITION_COUNT_VERSION);
+    bytes.extend_from_slice(&requested.to_be_bytes());
+    let crc = crc32(&bytes);
+    bytes.extend_from_slice(&crc.to_be_bytes());
+    static COUNT_TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp_path = root.join(format!(
+        "partition-count.meta.tmp-{}-{}",
+        std::process::id(),
+        COUNT_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    ));
+    {
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp_path)
+            .await?;
+        file.write_all(&bytes).await?;
+        file.sync_all().await?;
+    }
+    tokio::fs::rename(&tmp_path, &path).await?;
+    sync_parent_dir(root).await?;
+    Ok(lane_count)
 }
 
 pub async fn retained_start(

@@ -58,6 +58,13 @@ pub const OP_DELIVERY_ACK: u8 = 0x44;
 pub const OP_DELIVERY_ACK_RESPONSE: u8 = 0x45;
 pub const OP_DELIVERY_NACK: u8 = 0x46;
 pub const OP_DELIVERY_NACK_RESPONSE: u8 = 0x47;
+pub const OP_JOIN_GROUP_V2: u8 = 0x48;
+pub const OP_JOIN_GROUP_V2_RESPONSE: u8 = 0x49;
+pub const OP_HEARTBEAT: u8 = 0x4a;
+pub const OP_HEARTBEAT_RESPONSE: u8 = 0x4b;
+pub const OP_LEAVE_GROUP: u8 = 0x4c;
+pub const OP_LEAVE_GROUP_RESPONSE: u8 = 0x4d;
+pub const MAX_PARTITIONS: u32 = 1024;
 
 pub const MAX_V2_BODY: usize = 1 << 20;
 pub const MAX_GROUP_LEN: usize = 64;
@@ -474,6 +481,134 @@ pub fn parse_delivery_nack(
         String::from_utf8_lossy(&body[30..group_end]).into_owned(),
         String::from_utf8_lossy(&body[group_end + 2..]).into_owned(),
     ))
+}
+
+pub fn encode_join_group_v2(partition_count: u32, member: &str, group: &str) -> Vec<u8> {
+    let mut body = Vec::with_capacity(4 + 2 + member.len() + 2 + group.len());
+    body.extend_from_slice(&partition_count.to_be_bytes());
+    body.extend_from_slice(&(member.len() as u16).to_be_bytes());
+    body.extend_from_slice(member.as_bytes());
+    body.extend_from_slice(&(group.len() as u16).to_be_bytes());
+    body.extend_from_slice(group.as_bytes());
+    frame_wrap(OP_JOIN_GROUP_V2, &body)
+}
+
+pub fn parse_join_group_v2(body: &[u8]) -> Result<(u32, String, String), FrameError> {
+    if body.len() < 8 {
+        return Err(FrameError::InvalidFrameLength {
+            frame_len: body.len(),
+        });
+    }
+    let partition_count = be_u32(&body[0..4]);
+    let member_len = be_u16(&body[4..6]) as usize;
+    if partition_count == 0
+        || partition_count > MAX_PARTITIONS
+        || member_len == 0
+        || member_len > MAX_GROUP_LEN
+        || body.len() < 6 + member_len + 2
+    {
+        return Err(FrameError::InconsistentLengths {
+            frame_len: body.len(),
+            key_len: member_len,
+            value_len: partition_count as usize,
+        });
+    }
+    let member_end = 6 + member_len;
+    let group_len = be_u16(&body[member_end..member_end + 2]) as usize;
+    if group_len == 0 || group_len > MAX_GROUP_LEN || member_end + 2 + group_len != body.len() {
+        return Err(FrameError::InconsistentLengths {
+            frame_len: body.len(),
+            key_len: group_len,
+            value_len: member_len,
+        });
+    }
+    Ok((
+        partition_count,
+        String::from_utf8_lossy(&body[6..member_end]).into_owned(),
+        String::from_utf8_lossy(&body[member_end + 2..]).into_owned(),
+    ))
+}
+
+pub fn encode_heartbeat(epoch: u64, member: &str, group: &str) -> Vec<u8> {
+    let mut body = Vec::with_capacity(8 + 2 + member.len() + 2 + group.len());
+    body.extend_from_slice(&epoch.to_be_bytes());
+    body.extend_from_slice(&(member.len() as u16).to_be_bytes());
+    body.extend_from_slice(member.as_bytes());
+    body.extend_from_slice(&(group.len() as u16).to_be_bytes());
+    body.extend_from_slice(group.as_bytes());
+    body
+}
+
+pub fn encode_heartbeat_frame(epoch: u64, member: &str, group: &str) -> Vec<u8> {
+    frame_wrap(OP_HEARTBEAT, &encode_heartbeat(epoch, member, group))
+}
+
+pub fn encode_leave_group(epoch: u64, member: &str, group: &str) -> Vec<u8> {
+    frame_wrap(OP_LEAVE_GROUP, &encode_heartbeat(epoch, member, group))
+}
+
+pub fn parse_heartbeat(body: &[u8]) -> Result<(u64, String, String), FrameError> {
+    if body.len() < 12 {
+        return Err(FrameError::InvalidFrameLength {
+            frame_len: body.len(),
+        });
+    }
+    let epoch = be_u64(&body[0..8]);
+    let member_len = be_u16(&body[8..10]) as usize;
+    if member_len == 0 || member_len > MAX_GROUP_LEN || body.len() < 10 + member_len + 2 {
+        return Err(FrameError::InconsistentLengths {
+            frame_len: body.len(),
+            key_len: member_len,
+            value_len: 0,
+        });
+    }
+    let member_end = 10 + member_len;
+    let group_len = be_u16(&body[member_end..member_end + 2]) as usize;
+    if group_len == 0 || group_len > MAX_GROUP_LEN || member_end + 2 + group_len != body.len() {
+        return Err(FrameError::InconsistentLengths {
+            frame_len: body.len(),
+            key_len: group_len,
+            value_len: member_len,
+        });
+    }
+    Ok((
+        epoch,
+        String::from_utf8_lossy(&body[10..member_end]).into_owned(),
+        String::from_utf8_lossy(&body[member_end + 2..]).into_owned(),
+    ))
+}
+
+pub fn encode_group_response(opcode: u8, epoch: u64, owned: &[u32], status: u8) -> Vec<u8> {
+    let mut body = Vec::with_capacity(8 + 4 + owned.len() * 4 + 1);
+    body.extend_from_slice(&epoch.to_be_bytes());
+    body.extend_from_slice(&(owned.len() as u32).to_be_bytes());
+    for partition in owned {
+        body.extend_from_slice(&partition.to_be_bytes());
+    }
+    body.push(status);
+    frame_wrap(opcode, &body)
+}
+
+pub fn parse_group_response(body: &[u8]) -> Result<(u64, Vec<u32>, u8), FrameError> {
+    if body.len() < 13 {
+        return Err(FrameError::InvalidFrameLength {
+            frame_len: body.len(),
+        });
+    }
+    let epoch = be_u64(&body[0..8]);
+    let count = be_u32(&body[8..12]) as usize;
+    if 12 + count * 4 + 1 != body.len() {
+        return Err(FrameError::InconsistentLengths {
+            frame_len: body.len(),
+            key_len: count,
+            value_len: 0,
+        });
+    }
+    let mut owned = Vec::with_capacity(count);
+    for i in 0..count {
+        owned.push(be_u32(&body[12 + i * 4..16 + i * 4]));
+    }
+    Ok((epoch, owned, body[body.len() - 1]))
 }
 
 pub fn encode_join_ack(partition: u32, generation: u64, committed: u64, status: u8) -> Vec<u8> {

@@ -28,6 +28,8 @@ const KIND_DEAD: u8 = 5;
 const KIND_LEGACY_COMMIT: u8 = 6;
 const KIND_SNAPSHOT: u8 = 10;
 const KIND_META: u8 = 11;
+const KIND_GROUP_JOIN: u8 = 12;
+const KIND_GROUP_LEAVE: u8 = 13;
 const MAX_REASON_BYTES: usize = 255;
 
 pub trait Clock: Send + Sync {
@@ -80,6 +82,7 @@ pub struct ConsumerConfig {
     pub max_retry_delay_ms: u64,
     pub max_in_flight: usize,
     pub journal_compact_bytes: u64,
+    pub member_lease_ms: u64,
 }
 
 impl Default for ConsumerConfig {
@@ -91,6 +94,7 @@ impl Default for ConsumerConfig {
             max_retry_delay_ms: 30_000,
             max_in_flight: 256,
             journal_compact_bytes: 1 << 20,
+            member_lease_ms: 10_000,
         }
     }
 }
@@ -115,6 +119,11 @@ impl ConsumerConfig {
         if self.max_in_flight == 0 {
             return Err(CoordinatorError::InvalidConfig(
                 "max_in_flight must be non-zero",
+            ));
+        }
+        if self.member_lease_ms == 0 {
+            return Err(CoordinatorError::InvalidConfig(
+                "member_lease_ms must be non-zero",
             ));
         }
         if self.journal_compact_bytes == 0 {
@@ -253,6 +262,42 @@ pub struct GroupStatus {
     pub resolved_ahead: usize,
 }
 
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct MemberId(String);
+
+impl MemberId {
+    pub fn new(value: &str) -> Result<Self, CoordinatorError> {
+        if value.is_empty() || value.len() > 64 || value == "." || value == ".." {
+            return Err(CoordinatorError::InvalidConfig("invalid member id"));
+        }
+        if !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return Err(CoordinatorError::InvalidConfig("invalid member id"));
+        }
+        Ok(Self(value.to_string()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct GroupJoinOutcome {
+    pub epoch: u64,
+    pub owned: Vec<(PartitionId, u64)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct MemberInfo {
+    pub member_id: MemberId,
+    pub owned: Vec<PartitionId>,
+    pub last_heartbeat_ms: u64,
+    pub epoch: u64,
+}
+
 #[derive(Clone, Debug)]
 pub struct GroupPin {
     pub group: GroupId,
@@ -310,6 +355,20 @@ struct GroupState {
     pending: BTreeMap<u64, Pending>,
     resolved: BTreeSet<u64>,
     last_activity_ms: u64,
+    owner: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct MemberState {
+    last_heartbeat_ms: u64,
+    owned: BTreeSet<PartitionId>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct GroupMembership {
+    epoch: u64,
+    members: BTreeMap<String, MemberState>,
+    partitions: BTreeSet<PartitionId>,
 }
 
 impl Default for GroupState {
@@ -322,6 +381,7 @@ impl Default for GroupState {
             pending: BTreeMap::new(),
             resolved: BTreeSet::new(),
             last_activity_ms: 0,
+            owner: None,
         }
     }
 }
@@ -358,6 +418,7 @@ struct Inner {
     path: PathBuf,
     bytes_len: u64,
     groups: HashMap<(GroupId, PartitionId), GroupState>,
+    memberships: HashMap<GroupId, GroupMembership>,
     next_delivery_id: u64,
     ack_timeout_ms: u64,
     broken: bool,
@@ -869,6 +930,45 @@ fn apply_journal_entry(
             state.advance_committed();
             state.prune_below_committed();
         }
+        KIND_GROUP_JOIN => {
+            let epoch = cursor.u64()?;
+            let group = cursor.group()?;
+            let member_len = cursor.u16()? as usize;
+            let member_bytes = cursor.take(member_len)?.to_vec();
+            let member = String::from_utf8(member_bytes)
+                .map_err(|_| cursor.corrupt("invalid member id in consumer journal"))?;
+            let count = cursor.u32()? as usize;
+            let mut partitions = Vec::with_capacity(count);
+            for _ in 0..count {
+                partitions.push(PartitionId(cursor.u32()?));
+            }
+            cursor.finish()?;
+            let membership = inner.memberships.entry(group).or_default();
+            if epoch > membership.epoch {
+                membership.epoch = epoch;
+            }
+            for partition in partitions {
+                membership.partitions.insert(partition);
+            }
+            membership.members.entry(member).or_insert(MemberState {
+                last_heartbeat_ms: 0,
+                owned: BTreeSet::new(),
+            });
+        }
+        KIND_GROUP_LEAVE => {
+            let epoch = cursor.u64()?;
+            let group = cursor.group()?;
+            let member_len = cursor.u16()? as usize;
+            let member_bytes = cursor.take(member_len)?.to_vec();
+            let member = String::from_utf8(member_bytes)
+                .map_err(|_| cursor.corrupt("invalid member id in consumer journal"))?;
+            cursor.finish()?;
+            let membership = inner.memberships.entry(group).or_default();
+            if epoch > membership.epoch {
+                membership.epoch = epoch;
+            }
+            membership.members.remove(&member);
+        }
         KIND_SNAPSHOT => {
             let partition = PartitionId(cursor.u32()?);
             let generation = cursor.u64()?;
@@ -902,6 +1002,21 @@ fn apply_journal_entry(
                 );
             }
             let group = cursor.group()?;
+            let owner = if cursor.pos < cursor.bytes.len() {
+                match cursor.u8()? {
+                    0 => None,
+                    1 => {
+                        let owner_len = cursor.u16()? as usize;
+                        let owner_bytes = cursor.take(owner_len)?.to_vec();
+                        Some(String::from_utf8(owner_bytes).map_err(|_| {
+                            cursor.corrupt("invalid owner in consumer journal snapshot")
+                        })?)
+                    }
+                    _ => return Err(cursor.corrupt("invalid owner flag in snapshot")),
+                }
+            } else {
+                None
+            };
             cursor.finish()?;
             inner.groups.insert(
                 (group, partition),
@@ -913,6 +1028,7 @@ fn apply_journal_entry(
                     pending,
                     resolved,
                     last_activity_ms: 0,
+                    owner,
                 },
             );
         }
@@ -940,6 +1056,7 @@ impl ConsumerCoordinator {
             path: journal_path.clone(),
             bytes_len: 0,
             groups: HashMap::new(),
+            memberships: HashMap::new(),
             next_delivery_id: 1,
             ack_timeout_ms: config.ack_timeout_ms,
             broken: false,
@@ -1046,6 +1163,35 @@ impl ConsumerCoordinator {
                     pending.state = PendingState::Retry {
                         not_before_ms: now_ms,
                     };
+                }
+            }
+        }
+        {
+            let membership_groups: Vec<GroupId> = inner.memberships.keys().cloned().collect();
+            for group in membership_groups {
+                let (members, partitions): (Vec<String>, Vec<PartitionId>) = {
+                    let membership = &inner.memberships[&group];
+                    (
+                        membership.members.keys().cloned().collect(),
+                        membership.partitions.iter().copied().collect(),
+                    )
+                };
+                let assignment = compute_range_assignment(&members, &partitions);
+                let membership = inner.memberships.get_mut(&group).expect("membership");
+                for member_state in membership.members.values_mut() {
+                    if member_state.last_heartbeat_ms == 0 {
+                        member_state.last_heartbeat_ms = now_ms;
+                    }
+                    member_state.owned = BTreeSet::new();
+                }
+                for (member_id, owned) in &assignment {
+                    for partition in owned {
+                        let state = inner.groups.entry((group.clone(), *partition)).or_default();
+                        state.owner = Some(member_id.clone());
+                    }
+                    if let Some(member_state) = membership.members.get_mut(member_id) {
+                        member_state.owned = owned.clone();
+                    }
                 }
             }
         }
@@ -1269,34 +1415,33 @@ impl ConsumerCoordinator {
         }
     }
 
-    pub async fn join(
+    async fn fence_partition(
         &self,
+        inner: &mut Inner,
         group: &GroupId,
         partition: PartitionId,
-    ) -> Result<JoinOutcome, CoordinatorError> {
-        let mut inner = self.inner.lock().await;
-        self.ensure_group(&mut inner, group, partition).await?;
-        let (generation, committed) = {
+        owner: Option<String>,
+        active: bool,
+    ) -> Result<u64, CoordinatorError> {
+        self.ensure_group(inner, group, partition).await?;
+        let generation = {
             let state = inner
                 .groups
                 .get(&(group.clone(), partition))
                 .expect("group ensured");
-            (
-                state
-                    .generation
-                    .checked_add(1)
-                    .ok_or(CoordinatorError::InvalidConfig(
-                        "consumer generation exhausted",
-                    ))?,
-                state.committed,
-            )
+            state
+                .generation
+                .checked_add(1)
+                .ok_or(CoordinatorError::InvalidConfig(
+                    "consumer generation exhausted",
+                ))?
         };
         let mut payload = Vec::new();
         put_u32(&mut payload, partition.0);
         put_u64(&mut payload, generation);
         put_u16(&mut payload, group.as_str().len() as u16);
         payload.extend_from_slice(group.as_str().as_bytes());
-        self.append_entry(&mut inner, encode_frame(KIND_JOIN, &payload))
+        self.append_entry(inner, encode_frame(KIND_JOIN, &payload))
             .await?;
         let now_ms = self.now_ms();
         let state = inner
@@ -1305,8 +1450,38 @@ impl ConsumerCoordinator {
             .expect("group ensured");
         self.revoke_in_flight(state, now_ms);
         state.generation = generation;
-        state.session_active = true;
+        state.session_active = active;
+        state.owner = owner;
         state.last_activity_ms = now_ms;
+        Ok(generation)
+    }
+
+    pub async fn join(
+        &self,
+        group: &GroupId,
+        partition: PartitionId,
+    ) -> Result<JoinOutcome, CoordinatorError> {
+        let mut inner = self.inner.lock().await;
+        self.ensure_group(&mut inner, group, partition).await?;
+        let committed = inner
+            .groups
+            .get(&(group.clone(), partition))
+            .expect("group ensured")
+            .committed;
+        let generation = self
+            .fence_partition(&mut inner, group, partition, None, true)
+            .await?;
+        if let Some(membership) = inner.memberships.get_mut(group) {
+            membership.partitions.remove(&partition);
+            let members: Vec<String> = membership.members.keys().cloned().collect();
+            let partitions: Vec<PartitionId> = membership.partitions.iter().copied().collect();
+            let assignment = compute_range_assignment(&members, &partitions);
+            for (member_id, owned) in assignment {
+                if let Some(member_state) = membership.members.get_mut(&member_id) {
+                    member_state.owned = owned;
+                }
+            }
+        }
         if let Some(metrics) = &self.metrics {
             metrics.inc(&metrics.consumer_session_joins);
         }
@@ -1315,6 +1490,298 @@ impl ConsumerCoordinator {
             generation,
             committed,
         })
+    }
+
+    fn group_join_payload(
+        epoch: u64,
+        group: &GroupId,
+        member_id: &str,
+        partitions: &[PartitionId],
+    ) -> Vec<u8> {
+        let mut payload = Vec::new();
+        put_u64(&mut payload, epoch);
+        put_u16(&mut payload, group.as_str().len() as u16);
+        payload.extend_from_slice(group.as_str().as_bytes());
+        put_u16(&mut payload, member_id.len() as u16);
+        payload.extend_from_slice(member_id.as_bytes());
+        put_u32(&mut payload, partitions.len() as u32);
+        for partition in partitions {
+            put_u32(&mut payload, partition.0);
+        }
+        payload
+    }
+
+    fn group_leave_payload(epoch: u64, group: &GroupId, member_id: &str) -> Vec<u8> {
+        let mut payload = Vec::new();
+        put_u64(&mut payload, epoch);
+        put_u16(&mut payload, group.as_str().len() as u16);
+        payload.extend_from_slice(group.as_str().as_bytes());
+        put_u16(&mut payload, member_id.len() as u16);
+        payload.extend_from_slice(member_id.as_bytes());
+        payload
+    }
+
+    async fn rebalance(
+        &self,
+        inner: &mut Inner,
+        group: &GroupId,
+    ) -> Result<Vec<(PartitionId, u64)>, CoordinatorError> {
+        let (members, partitions): (Vec<String>, Vec<PartitionId>) =
+            match inner.memberships.get(group) {
+                Some(membership) => (
+                    membership.members.keys().cloned().collect(),
+                    membership.partitions.iter().copied().collect(),
+                ),
+                None => return Ok(Vec::new()),
+            };
+        let assignment = compute_range_assignment(&members, &partitions);
+        let mut desired: BTreeMap<PartitionId, Option<String>> = partitions
+            .iter()
+            .map(|partition| (*partition, None))
+            .collect();
+        for (member_id, owned) in &assignment {
+            for partition in owned {
+                desired.insert(*partition, Some(member_id.clone()));
+            }
+        }
+        if let Some(membership) = inner.memberships.get_mut(group) {
+            for (member_id, owned) in &assignment {
+                if let Some(member_state) = membership.members.get_mut(member_id) {
+                    member_state.owned = owned.clone();
+                }
+            }
+        }
+        let mut changes: Vec<(PartitionId, Option<String>)> = Vec::new();
+        for (partition, owner) in &desired {
+            let current = inner
+                .groups
+                .get(&(group.clone(), *partition))
+                .map(|state| state.owner.clone());
+            let current = match current {
+                Some(owner) => owner,
+                None => continue,
+            };
+            if current != *owner {
+                changes.push((*partition, owner.clone()));
+            }
+        }
+        let mut generations = Vec::new();
+        for (partition, owner) in changes {
+            let active = owner.is_some();
+            let generation = self
+                .fence_partition(inner, group, partition, owner, active)
+                .await?;
+            generations.push((partition, generation));
+        }
+        Ok(generations)
+    }
+
+    async fn expire_members(
+        &self,
+        inner: &mut Inner,
+        group: &GroupId,
+        now_ms: u64,
+        exclude: Option<&str>,
+    ) -> Result<bool, CoordinatorError> {
+        let expired: Vec<String> = match inner.memberships.get(group) {
+            Some(membership) => membership
+                .members
+                .iter()
+                .filter(|(member_id, state)| {
+                    Some(member_id.as_str()) != exclude
+                        && now_ms.saturating_sub(state.last_heartbeat_ms)
+                            > self.config.member_lease_ms
+                })
+                .map(|(member_id, _)| member_id.clone())
+                .collect(),
+            None => Vec::new(),
+        };
+        if expired.is_empty() {
+            return Ok(false);
+        }
+        let new_epoch = inner
+            .memberships
+            .get(group)
+            .expect("membership")
+            .epoch
+            .checked_add(1)
+            .ok_or(CoordinatorError::InvalidConfig("group epoch exhausted"))?;
+        let entries: Vec<Vec<u8>> = expired
+            .iter()
+            .map(|member_id| {
+                encode_frame(
+                    KIND_GROUP_LEAVE,
+                    &Self::group_leave_payload(new_epoch, group, member_id),
+                )
+            })
+            .collect();
+        self.append_entries(inner, &entries).await?;
+        let membership = inner.memberships.get_mut(group).expect("membership");
+        membership.epoch = new_epoch;
+        for member_id in &expired {
+            membership.members.remove(member_id);
+        }
+        self.rebalance(inner, group).await?;
+        Ok(true)
+    }
+
+    pub async fn join_group(
+        &self,
+        group: &GroupId,
+        member_id: &MemberId,
+        partitions: &[PartitionId],
+    ) -> Result<GroupJoinOutcome, CoordinatorError> {
+        let mut inner = self.inner.lock().await;
+        for partition in partitions {
+            self.ensure_group(&mut inner, group, *partition).await?;
+        }
+        let now_ms = self.now_ms();
+        self.expire_members(&mut inner, group, now_ms, Some(member_id.as_str()))
+            .await?;
+        let new_epoch = {
+            let membership = inner.memberships.entry(group.clone()).or_default();
+            membership
+                .epoch
+                .checked_add(1)
+                .ok_or(CoordinatorError::InvalidConfig("group epoch exhausted"))?
+        };
+        let payload = Self::group_join_payload(new_epoch, group, member_id.as_str(), partitions);
+        self.append_entry(&mut inner, encode_frame(KIND_GROUP_JOIN, &payload))
+            .await?;
+        {
+            let membership = inner.memberships.get_mut(group).expect("membership");
+            membership.epoch = new_epoch;
+            for partition in partitions {
+                membership.partitions.insert(*partition);
+            }
+            membership
+                .members
+                .entry(member_id.as_str().to_string())
+                .or_insert(MemberState {
+                    last_heartbeat_ms: now_ms,
+                    owned: BTreeSet::new(),
+                })
+                .last_heartbeat_ms = now_ms;
+        }
+        self.rebalance(&mut inner, group).await?;
+        if let Some(metrics) = &self.metrics {
+            metrics.inc(&metrics.consumer_session_joins);
+        }
+        self.maybe_compact(&mut inner).await;
+        let (epoch, owned) = self.member_owned(&inner, group, member_id.as_str());
+        Ok(GroupJoinOutcome { epoch, owned })
+    }
+
+    fn member_owned(
+        &self,
+        inner: &Inner,
+        group: &GroupId,
+        member_id: &str,
+    ) -> (u64, Vec<(PartitionId, u64)>) {
+        let membership = match inner.memberships.get(group) {
+            Some(membership) => membership,
+            None => return (0, Vec::new()),
+        };
+        let owned = membership
+            .members
+            .get(member_id)
+            .map(|state| state.owned.iter().copied().collect::<Vec<_>>())
+            .unwrap_or_default();
+        let mut result = Vec::with_capacity(owned.len());
+        for partition in owned {
+            let generation = inner
+                .groups
+                .get(&(group.clone(), partition))
+                .map(|state| state.generation)
+                .unwrap_or(0);
+            result.push((partition, generation));
+        }
+        (membership.epoch, result)
+    }
+
+    pub async fn heartbeat(
+        &self,
+        group: &GroupId,
+        member_id: &MemberId,
+        epoch: u64,
+    ) -> Result<GroupJoinOutcome, CoordinatorError> {
+        let mut inner = self.inner.lock().await;
+        let now_ms = self.now_ms();
+        self.expire_members(&mut inner, group, now_ms, Some(member_id.as_str()))
+            .await?;
+        let current_epoch = {
+            let membership = match inner.memberships.get(group) {
+                Some(membership) => membership,
+                None => return Err(CoordinatorError::StaleSession),
+            };
+            if !membership.members.contains_key(member_id.as_str()) {
+                self.fencing_failure();
+                return Err(CoordinatorError::StaleSession);
+            }
+            membership.epoch
+        };
+        if epoch != current_epoch {
+            self.fencing_failure();
+            return Err(CoordinatorError::StaleSession);
+        }
+        if let Some(membership) = inner.memberships.get_mut(group) {
+            if let Some(member_state) = membership.members.get_mut(member_id.as_str()) {
+                member_state.last_heartbeat_ms = now_ms;
+            }
+        }
+        let (epoch, owned) = self.member_owned(&inner, group, member_id.as_str());
+        Ok(GroupJoinOutcome { epoch, owned })
+    }
+
+    pub async fn leave_group(
+        &self,
+        group: &GroupId,
+        member_id: &MemberId,
+        epoch: u64,
+    ) -> Result<(), CoordinatorError> {
+        let mut inner = self.inner.lock().await;
+        let current_epoch = {
+            let membership = match inner.memberships.get(group) {
+                Some(membership) => membership,
+                None => return Err(CoordinatorError::StaleSession),
+            };
+            if !membership.members.contains_key(member_id.as_str()) || membership.epoch != epoch {
+                self.fencing_failure();
+                return Err(CoordinatorError::StaleSession);
+            }
+            membership.epoch
+        };
+        let new_epoch = current_epoch
+            .checked_add(1)
+            .ok_or(CoordinatorError::InvalidConfig("group epoch exhausted"))?;
+        let payload = Self::group_leave_payload(new_epoch, group, member_id.as_str());
+        self.append_entry(&mut inner, encode_frame(KIND_GROUP_LEAVE, &payload))
+            .await?;
+        {
+            let membership = inner.memberships.get_mut(group).expect("membership");
+            membership.epoch = new_epoch;
+            membership.members.remove(member_id.as_str());
+        }
+        self.rebalance(&mut inner, group).await?;
+        self.maybe_compact(&mut inner).await;
+        Ok(())
+    }
+
+    pub async fn group_members(&self, group: &GroupId) -> Vec<MemberInfo> {
+        let inner = self.inner.lock().await;
+        match inner.memberships.get(group) {
+            Some(membership) => membership
+                .members
+                .iter()
+                .map(|(member_id, state)| MemberInfo {
+                    member_id: MemberId(member_id.clone()),
+                    owned: state.owned.iter().copied().collect(),
+                    last_heartbeat_ms: state.last_heartbeat_ms,
+                    epoch: membership.epoch,
+                })
+                .collect(),
+            None => Vec::new(),
+        }
     }
 
     pub async fn release_session(
@@ -2218,7 +2685,27 @@ impl ConsumerCoordinator {
             }
             put_u16(&mut payload, key.0.as_str().len() as u16);
             payload.extend_from_slice(key.0.as_str().as_bytes());
+            match &state.owner {
+                None => payload.push(0),
+                Some(owner) => {
+                    payload.push(1);
+                    put_u16(&mut payload, owner.len() as u16);
+                    payload.extend_from_slice(owner.as_bytes());
+                }
+            }
             entries.push(encode_frame(KIND_SNAPSHOT, &payload));
+        }
+        let mut membership_groups: Vec<GroupId> = inner.memberships.keys().cloned().collect();
+        membership_groups.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        for group in &membership_groups {
+            let membership = &inner.memberships[group];
+            let partitions: Vec<PartitionId> = membership.partitions.iter().copied().collect();
+            for member_id in membership.members.keys() {
+                entries.push(encode_frame(
+                    KIND_GROUP_JOIN,
+                    &Self::group_join_payload(membership.epoch, group, member_id, &partitions),
+                ));
+            }
         }
         let mut buf = Vec::new();
         for entry in &entries {
@@ -2257,6 +2744,35 @@ fn encoded_reliable_size(record: &StoredRecord) -> usize {
 
 fn record_fits_reliable_frame(record: &StoredRecord, max_response_bytes: usize) -> bool {
     record.key.len() <= u16::MAX as usize && encoded_reliable_size(record) <= max_response_bytes
+}
+
+fn compute_range_assignment(
+    members: &[String],
+    partitions: &[PartitionId],
+) -> BTreeMap<String, BTreeSet<PartitionId>> {
+    let mut assignment: BTreeMap<String, BTreeSet<PartitionId>> = members
+        .iter()
+        .map(|member| (member.clone(), BTreeSet::new()))
+        .collect();
+    if members.is_empty() || partitions.is_empty() {
+        return assignment;
+    }
+    let base = partitions.len() / members.len();
+    let remainder = partitions.len() % members.len();
+    let mut index = 0usize;
+    for (position, member) in members.iter().enumerate() {
+        let count = base + usize::from(position < remainder);
+        for _ in 0..count {
+            if index < partitions.len() {
+                assignment
+                    .get_mut(member)
+                    .expect("member in assignment")
+                    .insert(partitions[index]);
+                index += 1;
+            }
+        }
+    }
+    assignment
 }
 
 fn counter_sub_saturating(counter: &AtomicU64, amount: u64) -> u64 {
