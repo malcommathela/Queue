@@ -681,6 +681,78 @@ pub(crate) async fn scan_segment(
     Ok(scan)
 }
 
+pub const SEQUENCE_CHECKPOINT_FILE: &str = "sequence.checkpoint";
+const CHECKPOINT_VERSION: u8 = 1;
+const CHECKPOINT_ENTRY_BYTES: usize = 4 + 1 + 4 + 8;
+
+fn encode_checkpoint_entry(sequence: u64) -> Vec<u8> {
+    let mut crc_data = Vec::with_capacity(1 + 8);
+    crc_data.push(CHECKPOINT_VERSION);
+    crc_data.extend_from_slice(&sequence.to_be_bytes());
+    let crc = crc32(&crc_data);
+    let mut out = Vec::with_capacity(CHECKPOINT_ENTRY_BYTES);
+    out.extend_from_slice(&13u32.to_be_bytes());
+    out.push(CHECKPOINT_VERSION);
+    out.extend_from_slice(&crc.to_be_bytes());
+    out.extend_from_slice(&sequence.to_be_bytes());
+    out
+}
+
+pub async fn load_sequence_checkpoint(dir: &Path) -> Result<Option<u64>, StorageError> {
+    let path = dir.join(SEQUENCE_CHECKPOINT_FILE);
+    let bytes = match tokio::fs::read(&path).await {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let mut max_sequence: Option<u64> = None;
+    let mut pos = 0usize;
+    let mut torn: Option<usize> = None;
+    while pos < bytes.len() {
+        if bytes.len() - pos < CHECKPOINT_ENTRY_BYTES {
+            torn = Some(pos);
+            break;
+        }
+        let is_final = pos + CHECKPOINT_ENTRY_BYTES >= bytes.len();
+        let entry_len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        let version = bytes[pos + 4];
+        let stored_crc = u32::from_be_bytes(bytes[pos + 5..pos + 9].try_into().unwrap());
+        let sequence = u64::from_be_bytes(bytes[pos + 9..pos + 17].try_into().unwrap());
+        let mut crc_data = Vec::with_capacity(9);
+        crc_data.push(version);
+        crc_data.extend_from_slice(&sequence.to_be_bytes());
+        if entry_len != 13 || version != CHECKPOINT_VERSION || crc32(&crc_data) != stored_crc {
+            if is_final {
+                torn = Some(pos);
+                break;
+            }
+            return Err(StorageError::Corruption {
+                path: path.clone(),
+                byte_offset: pos as u64,
+                reason: "sequence checkpoint journal corrupt",
+            });
+        }
+        max_sequence = Some(max_sequence.map_or(sequence, |current| current.max(sequence)));
+        pos += CHECKPOINT_ENTRY_BYTES;
+    }
+    if let Some(valid_end) = torn {
+        let file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .await?;
+        file.set_len(valid_end as u64).await?;
+        file.sync_all().await?;
+    }
+    Ok(max_sequence)
+}
+
+pub async fn sequence_checkpoint_floor(
+    root: &Path,
+    partition: PartitionId,
+) -> Result<Option<u64>, StorageError> {
+    load_sequence_checkpoint(&partition.path_in(root)).await
+}
+
 pub async fn recover_next_sequence(
     root: &Path,
     lane_count: usize,
@@ -690,6 +762,9 @@ pub async fn recover_next_sequence(
     for lane in 0..lane_count {
         let partition = PartitionId(lane as u32);
         reconcile_retention_manifest(&partition.path_in(root)).await?;
+        if let Some(floor) = sequence_checkpoint_floor(root, partition).await? {
+            max_sequence = Some(max_sequence.map_or(floor, |current| current.max(floor)));
+        }
         let start = retained_start(root, partition).await?;
         let mut reader = LogReader::open(root, partition, config, start).await?;
         while let Some(record) = reader.next_record().await? {
@@ -786,6 +861,17 @@ pub struct SegmentedLog {
     start_offset: LogOffset,
     last_sequence: Option<u64>,
     recovery: RecoveryReport,
+    seq_checkpoint_file: Option<File>,
+    checkpoint_max: Option<u64>,
+}
+
+fn max_sequence(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.max(y)),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
 }
 
 impl SegmentedLog {
@@ -799,6 +885,20 @@ impl SegmentedLog {
         tokio::fs::create_dir_all(&dir).await?;
         let manifest = reconcile_retention_manifest(&dir).await?;
         let start_offset = manifest.retained_start;
+        let checkpoint_max = load_sequence_checkpoint(&dir).await?;
+        let checkpoint_path = dir.join(SEQUENCE_CHECKPOINT_FILE);
+        if !checkpoint_path.exists() {
+            let created = File::create(&checkpoint_path).await?;
+            created.sync_all().await?;
+            drop(created);
+            sync_parent_dir(&dir).await?;
+        }
+        let seq_checkpoint_file = Some(
+            tokio::fs::OpenOptions::new()
+                .append(true)
+                .open(&checkpoint_path)
+                .await?,
+        );
         let files = list_segment_files(&dir).await?;
         let mut segments: Vec<SegmentInfo> = Vec::new();
         let mut end_offset = start_offset;
@@ -856,6 +956,7 @@ impl SegmentedLog {
             }
         }
         report.segments = segments.len();
+        let last_sequence = max_sequence(last_sequence, checkpoint_max);
         let active_path = segments.last().unwrap().path.clone();
         let active = tokio::fs::OpenOptions::new()
             .append(true)
@@ -871,6 +972,8 @@ impl SegmentedLog {
             start_offset,
             last_sequence,
             recovery: report,
+            seq_checkpoint_file,
+            checkpoint_max,
         })
     }
 
@@ -934,6 +1037,20 @@ impl SegmentedLog {
     }
 
     pub async fn sync_active(&mut self) -> Result<(), StorageError> {
+        if let Some(sequence) = self.last_sequence {
+            let needs_checkpoint = match self.checkpoint_max {
+                Some(max) => sequence > max,
+                None => true,
+            };
+            if needs_checkpoint {
+                let entry = encode_checkpoint_entry(sequence);
+                if let Some(file) = self.seq_checkpoint_file.as_mut() {
+                    file.write_all(&entry).await?;
+                    file.sync_all().await?;
+                }
+                self.checkpoint_max = Some(sequence);
+            }
+        }
         if let Some(file) = self.active.as_mut() {
             file.flush().await?;
             file.sync_all().await?;
@@ -1056,7 +1173,7 @@ impl SegmentedLog {
             );
         }
         self.end_offset = end;
-        self.last_sequence = kept_sequence;
+        self.last_sequence = max_sequence(kept_sequence, self.checkpoint_max);
         Ok(())
     }
 

@@ -102,6 +102,28 @@ open exactly as before (retained start 0). Appending after retention
 continues at the existing end offset; `recover_next_sequence` starts each
 lane at its retained start.
 
+### Producer-sequence checkpoint
+
+Scanning surviving records is not a safe way to reconstruct the next
+global sequence once retention can delete the records holding the highest
+sequences (e.g. a crash after rotation created an empty active segment,
+followed by retention of the sealed segments). Each partition therefore
+also has a `sequence.checkpoint` append-only journal (same
+length/version/CRC framing as the other journals; torn final entry
+truncated, mid-file corruption fatal). Ordering:
+
+1. `SegmentedLog::append` records the sequence in memory.
+2. `sync_active` first appends+syncs a checkpoint entry for the highest
+   sequence so far, then syncs the segment. A sequence is therefore
+   checkpoint-durable before any caller can treat its record as durable.
+3. Recovery takes the maximum of the checkpoint floor and the highest
+   surviving record; the checkpoint only ever grows and is never deleted
+   by retention (it is not a `.seg` file), so the floor cannot regress.
+   A checkpoint ahead of the surviving records (crash between checkpoint
+   sync and segment sync) simply leaves a harmless sequence gap.
+4. Directories predating the checkpoint have no file: recovery falls back
+   to the surviving-record scan, exactly as before.
+
 Known recovery edge: if a crash occurs after the file deletion but before
 the directory sync is durable, the file may reappear; recovery then rolls
 back the intent and keeps the segment — safe, and a later run retries.

@@ -509,6 +509,126 @@ async fn deletion_failure_fails_closed_and_corrupt_manifest_rejected() {
 }
 
 #[tokio::test]
+async fn sequence_floor_survives_rotation_crash_and_retention() {
+    let root = temp_root("sequence-floor");
+    let partition = PartitionId(0);
+    let (end, bases) = seed(&root, partition, 8, 100).await;
+    {
+        let mut log = SegmentedLog::open(&root, partition, seg_config())
+            .await
+            .unwrap();
+        log.sync_active().await.unwrap();
+    }
+    // Simulate a crash during rotation: empty active segment exists at the
+    // end offset, no further record was appended to it.
+    let dir = partition.path_in(&root);
+    let rotated = dir.join(format!("{:020}.seg", end.0));
+    std::fs::write(&rotated, b"").unwrap();
+    assert!(bases.len() >= 2);
+    let report = enforce(
+        &root,
+        partition,
+        RetentionPolicy {
+            max_bytes_per_partition: Some(1),
+            ..RetentionPolicy::default()
+        },
+        end,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(report.segments_deleted >= 1);
+    assert_eq!(
+        recover_next_sequence(&root, 1, seg_config()).await.unwrap(),
+        108
+    );
+    let mut log = SegmentedLog::open(&root, partition, seg_config())
+        .await
+        .unwrap();
+    assert_eq!(log.end_offset(), end);
+    let reused = log.append(107, b"key", b"reused").await.unwrap_err();
+    assert!(matches!(reused, StorageError::Corruption { .. }));
+    let position = log.append(108, b"key", b"fresh").await.unwrap();
+    assert_eq!(position.offset, end);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn sequence_checkpoint_torn_tail_and_legacy_absence() {
+    let root = temp_root("checkpoint-torn");
+    let partition = PartitionId(0);
+    let (end, _) = seed(&root, partition, 6, 50).await;
+    {
+        let mut log = SegmentedLog::open(&root, partition, seg_config())
+            .await
+            .unwrap();
+        log.sync_active().await.unwrap();
+    }
+    let dir = partition.path_in(&root);
+    let checkpoint = dir.join("sequence.checkpoint");
+    {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&checkpoint)
+            .unwrap();
+        file.write_all(&[0u8, 0, 0, 13, 1, 0]).unwrap();
+        file.sync_all().unwrap();
+    }
+    assert_eq!(
+        recover_next_sequence(&root, 1, seg_config()).await.unwrap(),
+        56
+    );
+    std::fs::remove_file(&checkpoint).unwrap();
+    assert_eq!(
+        recover_next_sequence(&root, 1, seg_config()).await.unwrap(),
+        56
+    );
+    assert_eq!(
+        SegmentedLog::open(&root, partition, seg_config())
+            .await
+            .unwrap()
+            .end_offset(),
+        end
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn multi_lane_global_sequence_survives_retention_of_max_lane() {
+    let root = temp_root("sequence-multilane");
+    let partition0 = PartitionId(0);
+    let partition1 = PartitionId(1);
+    let (end0, _) = seed(&root, partition0, 4, 0).await;
+    let (end1, _) = seed(&root, partition1, 4, 100).await;
+    for (partition, end) in [(partition0, end0), (partition1, end1)] {
+        let mut log = SegmentedLog::open(&root, partition, seg_config())
+            .await
+            .unwrap();
+        log.sync_active().await.unwrap();
+        let dir = partition.path_in(&root);
+        std::fs::write(dir.join(format!("{:020}.seg", end.0)), b"").unwrap();
+    }
+    enforce(
+        &root,
+        partition1,
+        RetentionPolicy {
+            max_bytes_per_partition: Some(1),
+            ..RetentionPolicy::default()
+        },
+        end1,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        recover_next_sequence(&root, 2, seg_config()).await.unwrap(),
+        104
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
 async fn coordinator_pins_and_expired_offset_error() {
     let root = temp_root("coordinator-pins");
     let partition = PartitionId(10);
