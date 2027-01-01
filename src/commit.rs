@@ -246,6 +246,8 @@ pub struct CommitJournal {
     /// open. Consumed by the dispatcher to seed `DedupStore` so the
     /// separate dedup file sync leaves the ack critical path.
     pub dedup_mappings: Vec<((u16, u64), u64)>,
+    fail_next_write: bool,
+    fail_next_sync: bool,
 }
 
 async fn sync_dir(dir: &Path) -> Result<(), StorageError> {
@@ -273,6 +275,8 @@ impl CommitJournal {
             entry_count: 0,
             recovery: JournalRecovery::default(),
             dedup_mappings: Vec::new(),
+            fail_next_write: false,
+            fail_next_sync: false,
         };
         if !existed {
             File::create(&path).await?;
@@ -608,6 +612,16 @@ impl CommitJournal {
         self.recovery
     }
 
+    #[doc(hidden)]
+    pub fn fail_next_write(&mut self) {
+        self.fail_next_write = true;
+    }
+
+    #[doc(hidden)]
+    pub fn fail_next_sync(&mut self) {
+        self.fail_next_sync = true;
+    }
+
     pub async fn append_batch(&mut self, entries: &[JournalEntry]) -> Result<(), StorageError> {
         self.append_batch_timed(entries).await.map(|_| ())
     }
@@ -666,9 +680,23 @@ impl CommitJournal {
         }
         let file = self.file.as_mut().unwrap();
         let write_t0 = tokio::time::Instant::now();
+        if self.fail_next_write {
+            self.fail_next_write = false;
+            let half = bytes.len() / 2;
+            let _ = file.write_all(&bytes[..half]).await;
+            return Err(StorageError::Io(std::io::Error::other(
+                "injected journal write failure",
+            )));
+        }
         file.write_all(&bytes).await?;
         let write_ns = write_t0.elapsed();
         let sync_t0 = tokio::time::Instant::now();
+        if self.fail_next_sync {
+            self.fail_next_sync = false;
+            return Err(StorageError::Io(std::io::Error::other(
+                "injected journal sync failure",
+            )));
+        }
         file.sync_all().await?;
         let sync_ns = sync_t0.elapsed();
         for entry in entries {

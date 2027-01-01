@@ -361,6 +361,7 @@ struct Inner {
     next_delivery_id: u64,
     ack_timeout_ms: u64,
     broken: bool,
+    journal_fail: bool,
 }
 
 pub struct ConsumerCoordinator {
@@ -942,6 +943,7 @@ impl ConsumerCoordinator {
             next_delivery_id: 1,
             ack_timeout_ms: config.ack_timeout_ms,
             broken: false,
+            journal_fail: false,
         };
         if !journal_path.exists() {
             let created = File::create(&journal_path).await?;
@@ -1135,6 +1137,11 @@ impl ConsumerCoordinator {
     ) -> Result<(), CoordinatorError> {
         if entries.is_empty() {
             return Ok(());
+        }
+        if inner.journal_fail {
+            return Err(
+                StorageError::Io(io::Error::other("injected consumer journal failure")).into(),
+            );
         }
         if inner.broken {
             return Err(
@@ -1400,6 +1407,12 @@ impl ConsumerCoordinator {
             });
         }
         Ok(())
+    }
+
+    #[doc(hidden)]
+    pub async fn set_journal_failure(&self, fail: bool) {
+        let mut inner = self.inner.lock().await;
+        inner.journal_fail = fail;
     }
 
     pub async fn set_dlq_write_failure(&self, fail: bool) {
