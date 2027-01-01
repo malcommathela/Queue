@@ -1409,6 +1409,7 @@ impl ConsumerCoordinator {
         Ok(())
     }
 
+    #[doc(hidden)]
     pub async fn set_journal_failure(&self, fail: bool) {
         let mut inner = self.inner.lock().await;
         inner.journal_fail = fail;

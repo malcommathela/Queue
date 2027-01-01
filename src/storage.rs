@@ -1003,14 +1003,17 @@ impl SegmentedLog {
         self.recovery
     }
 
+    #[doc(hidden)]
     pub fn fail_next_append(&mut self) {
         self.fail_next_append = true;
     }
 
+    #[doc(hidden)]
     pub fn fail_next_partial_append(&mut self) {
         self.fail_next_partial_append = true;
     }
 
+    #[doc(hidden)]
     pub fn fail_next_sync(&mut self) {
         self.fail_next_sync = true;
     }

@@ -612,10 +612,12 @@ impl CommitJournal {
         self.recovery
     }
 
+    #[doc(hidden)]
     pub fn fail_next_write(&mut self) {
         self.fail_next_write = true;
     }
 
+    #[doc(hidden)]
     pub fn fail_next_sync(&mut self) {
         self.fail_next_sync = true;
     }

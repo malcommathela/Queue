@@ -646,6 +646,12 @@ pub fn spawn_dispatcher_v2_supervised(
                 lock_buffer(&coordinator_buffer).finish()?;
                 Ok::<u64, DispatchError>(retired_total)
             });
+            if lane_handles.iter().any(|h| h.is_finished()) || coordinator_handle.is_finished() {
+                return Err(StorageError::Io(std::io::Error::other(
+                    "pipeline task failed during startup",
+                ))
+                .into());
+            }
             health.mark_ready();
             let mut first_error: Option<DispatchError> = None;
             let mut sequence = start_sequence;
@@ -941,6 +947,12 @@ fn spawn_pipeline(
                 lock_buffer(&coordinator_buffer).finish()?;
                 Ok::<u64, DispatchError>(retired_total)
             });
+            if lane_handles.iter().any(|h| h.is_finished()) || coordinator_handle.is_finished() {
+                return Err(StorageError::Io(std::io::Error::other(
+                    "pipeline task failed during startup",
+                ))
+                .into());
+            }
             health.mark_ready();
             let mut first_error: Option<DispatchError> = None;
             let mut sequence = start_sequence;
