@@ -1,4 +1,5 @@
 pub mod batching;
+pub mod cluster;
 pub mod commit;
 pub mod consumer;
 pub mod consumer_coordinator;
