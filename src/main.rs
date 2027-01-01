@@ -1,11 +1,16 @@
 use chronos_mq::commit::{DurableVisibility, IngressMessage};
 use chronos_mq::consumer::VisibilityBoundary;
-use chronos_mq::consumer_coordinator::{ConsumerConfig, ConsumerCoordinator, SystemClock};
+use chronos_mq::consumer_coordinator::{
+    Clock, ConsumerConfig, ConsumerCoordinator, SystemClock,
+};
 use chronos_mq::dispatcher::{
     spawn_dispatcher_v2_supervised, DispatcherConfig, PipelineHealth, DEFAULT_INGRESS_CAPACITY,
 };
 use chronos_mq::frame::{FrameLimits, RawMessage};
+use chronos_mq::consumer::list_legacy_committed;
 use chronos_mq::metrics::Metrics;
+use chronos_mq::retention::{enforce_retention, ConsumerPinInput, RetentionFaults, RetentionPolicy};
+use chronos_mq::storage::PartitionId;
 use chronos_mq::server::{run_server_with_config, ServerConfig, V2Broker};
 use std::io;
 use std::path::PathBuf;
@@ -111,6 +116,19 @@ async fn main() -> io::Result<()> {
             io::Error::other(format!("consumer coordinator failed to open: {error}"))
         })?,
     );
+    let retention_policy = RetentionPolicy {
+        max_bytes_per_partition: env_u64("CHRONOS_RETENTION_MAX_BYTES_PER_PARTITION"),
+        max_age: env_u64("CHRONOS_RETENTION_MAX_AGE_SECS").map(Duration::from_secs),
+        max_sealed_segments: env_usize("CHRONOS_RETENTION_MAX_SEALED_SEGMENTS"),
+        group_expiry: env_u64("CHRONOS_RETENTION_GROUP_EXPIRY_SECS").map(Duration::from_secs),
+    };
+    retention_policy
+        .validate()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+    let retention_root = storage_root.clone();
+    let retention_visibility = visibility.clone();
+    let retention_coordinator = coordinator.clone();
+    let retention_metrics = metrics.clone();
     let server_config = ServerConfig {
         limits: FrameLimits::default(),
         max_connections: env_usize("CHRONOS_MAX_CONNECTIONS").unwrap_or(128),
@@ -127,6 +145,102 @@ async fn main() -> io::Result<()> {
         }),
     };
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let retention_handle = if retention_policy.enabled() {
+        let interval = Duration::from_secs(
+            env_u64("CHRONOS_RETENTION_INTERVAL_SECS").unwrap_or(300),
+        );
+        let mut retention_shutdown = shutdown_rx.clone();
+        Some(tokio::spawn(async move {
+            let clock = SystemClock;
+            loop {
+                tokio::select! {
+                    _ = retention_shutdown.changed() => break,
+                    _ = tokio::time::sleep(interval) => {}
+                }
+                if *retention_shutdown.borrow() {
+                    break;
+                }
+                let mut total_bytes = 0u64;
+                let mut retained = 0u64;
+                let mut retained_segments = 0u64;
+                let mut oldest = u64::MAX;
+                let mut newest = 0u64;
+                for lane in 0..lane_count {
+                    let partition = PartitionId(lane as u32);
+                    let reliable_pins = retention_coordinator.consumer_pins(partition).await;
+                    let mut pins: Vec<ConsumerPinInput> = reliable_pins
+                        .iter()
+                        .map(|pin| ConsumerPinInput {
+                            group: pin.group.as_str().to_string(),
+                            committed: pin.committed,
+                            reliable: true,
+                            session_active: pin.session_active,
+                            last_activity_ms: pin.last_activity_ms,
+                        })
+                        .collect();
+                    match list_legacy_committed(&retention_root, partition).await {
+                        Ok(legacy_pins) => {
+                            for (group, committed) in legacy_pins {
+                                if !pins.iter().any(|pin| pin.group == group.as_str()) {
+                                    pins.push(ConsumerPinInput {
+                                        group: group.as_str().to_string(),
+                                        committed,
+                                        reliable: false,
+                                        session_active: false,
+                                        last_activity_ms: 0,
+                                    });
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(error = %error, partition = %partition, "legacy consumer enumeration failed; retention skipped for partition");
+                            retention_metrics.inc(&retention_metrics.retention_failures);
+                            continue;
+                        }
+                    }
+                    let visible_end = retention_visibility.visible_end(partition);
+                    match enforce_retention(
+                        &retention_root,
+                        partition,
+                        segment_config,
+                        &retention_policy,
+                        visible_end,
+                        &pins,
+                        std::time::SystemTime::now(),
+                        clock.now_ms(),
+                        RetentionFaults::default(),
+                    )
+                    .await
+                    {
+                        Ok(report) => {
+                            retention_metrics.inc(&retention_metrics.retention_runs);
+                            retention_metrics.inc_n(&retention_metrics.segments_deleted, report.segments_deleted);
+                            retention_metrics.inc_n(&retention_metrics.bytes_reclaimed, report.bytes_reclaimed);
+                            retention_metrics.inc_n(&retention_metrics.segments_blocked_by_consumer, report.blocked_by_consumer);
+                            retention_metrics.inc_n(&retention_metrics.segments_blocked_by_durability, report.blocked_by_durability);
+                            retention_metrics.inc_n(&retention_metrics.segments_blocked_by_policy, report.blocked_by_policy);
+                            total_bytes += report.total_bytes;
+                            retained += report.retained_bytes;
+                            retained_segments += report.retained_segments;
+                            oldest = oldest.min(report.retained_start.0);
+                            newest = newest.max(report.visible_end.0);
+                        }
+                        Err(error) => {
+                            tracing::warn!(error = %error, partition = %partition, "retention run failed");
+                            retention_metrics.inc(&retention_metrics.retention_failures);
+                        }
+                    }
+                }
+                retention_metrics.storage_bytes.store(total_bytes, std::sync::atomic::Ordering::Relaxed);
+                retention_metrics.retained_bytes.store(retained, std::sync::atomic::Ordering::Relaxed);
+                retention_metrics.retained_segments.store(retained_segments, std::sync::atomic::Ordering::Relaxed);
+                retention_metrics.oldest_retained_offset.store(if oldest == u64::MAX { 0 } else { oldest }, std::sync::atomic::Ordering::Relaxed);
+                retention_metrics.newest_durable_offset.store(newest, std::sync::atomic::Ordering::Relaxed);
+            }
+        }))
+    } else {
+        None
+    };
     // The server runs as an explicit task — NEVER as a future dropped by
     // a winning select! branch (dropping detaches its handler tasks).
     // Termination causes are folded into one path: signal the server,
@@ -211,6 +325,17 @@ async fn main() -> io::Result<()> {
                 timeout_secs = SHUTDOWN_TIMEOUT.as_secs(),
                 "legacy forwarder did not terminate within shutdown timeout"
             );
+        }
+    }
+    if let Some(retention_handle) = retention_handle {
+        match tokio::time::timeout(SHUTDOWN_TIMEOUT, retention_handle).await {
+            Ok(Ok(())) => {}
+            Ok(Err(join_err)) => {
+                tracing::error!(error = %join_err, "retention task panicked");
+            }
+            Err(_) => {
+                tracing::error!("retention task did not terminate within shutdown timeout");
+            }
         }
     }
     drop(ingress_tx);

@@ -486,7 +486,7 @@ impl FaultKind {
     }
 }
 
-struct ScanFault {
+pub(crate) struct ScanFault {
     kind: FaultKind,
     byte_offset: u64,
     declared_total: Option<u64>,
@@ -638,13 +638,13 @@ async fn read_raw_record(
     }))
 }
 
-struct SegmentScan {
-    record_count: u64,
-    valid_end: u64,
-    fault: Option<ScanFault>,
+pub(crate) struct SegmentScan {
+    pub(crate) record_count: u64,
+    pub(crate) valid_end: u64,
+    pub(crate) fault: Option<ScanFault>,
 }
 
-async fn scan_segment(
+pub(crate) async fn scan_segment(
     path: &Path,
     max_record_size: usize,
     last_sequence: &mut Option<u64>,
@@ -722,7 +722,9 @@ fn is_torn_tail(fault: &ScanFault, file_len: u64) -> bool {
     }
 }
 
-async fn list_segment_files(dir: &Path) -> Result<Vec<(LogOffset, PathBuf)>, StorageError> {
+pub(crate) async fn list_segment_files(
+    dir: &Path,
+) -> Result<Vec<(LogOffset, PathBuf)>, StorageError> {
     let mut out = Vec::new();
     let mut entries = match tokio::fs::read_dir(dir).await {
         Ok(entries) => entries,
@@ -753,11 +755,11 @@ async fn list_segment_files(dir: &Path) -> Result<Vec<(LogOffset, PathBuf)>, Sto
     Ok(out)
 }
 
-fn segment_path(dir: &Path, base: LogOffset) -> PathBuf {
+pub(crate) fn segment_path(dir: &Path, base: LogOffset) -> PathBuf {
     dir.join(format!("{:020}.seg", base.0))
 }
 
-async fn created_at(path: &Path) -> SystemTime {
+pub(crate) async fn created_at(path: &Path) -> SystemTime {
     match tokio::fs::metadata(path).await {
         Ok(meta) => meta
             .created()

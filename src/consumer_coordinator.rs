@@ -1,4 +1,6 @@
-use crate::consumer::{load_committed, persist_committed, GroupId, VisibilityBoundary};
+use crate::consumer::{
+    load_committed, load_committed_if_present, persist_committed, GroupId, VisibilityBoundary,
+};
 use crate::metrics::Metrics;
 use crate::storage::{
     crc32, LogOffset, LogReader, PartitionId, SegmentConfig, StorageError, StoredRecord,
@@ -163,6 +165,11 @@ pub enum CoordinatorError {
     },
     DlqWriteFailed,
     ReliableManagedGroup,
+    OffsetExpired {
+        offset: LogOffset,
+        start: LogOffset,
+        end: LogOffset,
+    },
 }
 
 impl fmt::Display for CoordinatorError {
@@ -184,6 +191,10 @@ impl fmt::Display for CoordinatorError {
             Self::ReliableManagedGroup => {
                 write!(f, "consumer group is managed by reliable delivery")
             }
+            Self::OffsetExpired { offset, start, end } => write!(
+                f,
+                "offset {offset} expired by retention, retained start is {start}, log end is {end}"
+            ),
         }
     }
 }
@@ -243,6 +254,15 @@ pub struct GroupStatus {
 }
 
 #[derive(Clone, Debug)]
+pub struct GroupPin {
+    pub group: GroupId,
+    pub committed: LogOffset,
+    pub session_active: bool,
+    pub generation: u64,
+    pub last_activity_ms: u64,
+}
+
+#[derive(Clone, Debug)]
 pub struct DeadLetterEntry {
     pub group: GroupId,
     pub partition: PartitionId,
@@ -289,6 +309,7 @@ struct GroupState {
     next_offset: LogOffset,
     pending: BTreeMap<u64, Pending>,
     resolved: BTreeSet<u64>,
+    last_activity_ms: u64,
 }
 
 impl Default for GroupState {
@@ -300,6 +321,7 @@ impl Default for GroupState {
             next_offset: LogOffset::ZERO,
             pending: BTreeMap::new(),
             resolved: BTreeSet::new(),
+            last_activity_ms: 0,
         }
     }
 }
@@ -889,6 +911,7 @@ fn apply_journal_entry(
                     next_offset,
                     pending,
                     resolved,
+                    last_activity_ms: 0,
                 },
             );
         }
@@ -1011,6 +1034,9 @@ impl ConsumerCoordinator {
         }
         let now_ms = clock.now_ms();
         for state in inner.groups.values_mut() {
+            if state.last_activity_ms == 0 {
+                state.last_activity_ms = now_ms;
+            }
             state.session_active = false;
             for pending in state.pending.values_mut() {
                 if pending.state.is_in_flight() {
@@ -1089,7 +1115,10 @@ impl ConsumerCoordinator {
         if inner.groups.contains_key(&key) {
             return Ok(());
         }
-        let legacy = load_committed(&self.root, group, partition).await?;
+        let legacy = match load_committed_if_present(&self.root, group, partition).await? {
+            Some(offset) => offset,
+            None => crate::storage::retained_start(&self.root, partition).await?,
+        };
         let mut state = GroupState {
             committed: legacy,
             ..GroupState::default()
@@ -1270,6 +1299,7 @@ impl ConsumerCoordinator {
         self.revoke_in_flight(state, now_ms);
         state.generation = generation;
         state.session_active = true;
+        state.last_activity_ms = now_ms;
         if let Some(metrics) = &self.metrics {
             metrics.inc(&metrics.consumer_session_joins);
         }
@@ -1331,6 +1361,47 @@ impl ConsumerCoordinator {
             }))
     }
 
+    pub async fn consumer_pins(&self, partition: PartitionId) -> Vec<GroupPin> {
+        let inner = self.inner.lock().await;
+        let mut pins: Vec<GroupPin> = inner
+            .groups
+            .iter()
+            .filter(|((_, pinned_partition), _)| *pinned_partition == partition)
+            .map(|((group, _), state)| GroupPin {
+                group: group.clone(),
+                committed: state.committed,
+                session_active: state.session_active,
+                generation: state.generation,
+                last_activity_ms: state.last_activity_ms,
+            })
+            .collect();
+        pins.sort_by(|a, b| a.group.as_str().cmp(b.group.as_str()));
+        pins
+    }
+
+    fn touch_activity(&self, inner: &mut Inner, group: &GroupId, partition: PartitionId) {
+        let now_ms = self.now_ms();
+        if let Some(state) = inner.groups.get_mut(&(group.clone(), partition)) {
+            state.last_activity_ms = now_ms;
+        }
+    }
+
+    async fn check_not_expired(
+        &self,
+        offset: LogOffset,
+        partition: PartitionId,
+    ) -> Result<(), CoordinatorError> {
+        let start = crate::storage::retained_start(&self.root, partition).await?;
+        if offset.0 < start.0 {
+            return Err(CoordinatorError::OffsetExpired {
+                offset,
+                start,
+                end: self.visibility.visible_end(partition),
+            });
+        }
+        Ok(())
+    }
+
     pub async fn set_dlq_write_failure(&self, fail: bool) {
         let mut dlq = self.dlq.lock().await;
         dlq.fail_writes = fail;
@@ -1380,6 +1451,13 @@ impl ConsumerCoordinator {
         let mut inner = self.inner.lock().await;
         self.ensure_group(&mut inner, group, partition).await?;
         self.check_session(&inner, group, partition, generation)?;
+        let committed_now = inner
+            .groups
+            .get(&(group.clone(), partition))
+            .expect("group ensured")
+            .committed;
+        self.check_not_expired(committed_now, partition).await?;
+        self.touch_activity(&mut inner, group, partition);
         let now_ms = self.now_ms();
         self.sweep_locked(&mut inner, group, partition, now_ms)
             .await?;
@@ -1576,6 +1654,7 @@ impl ConsumerCoordinator {
         let mut inner = self.inner.lock().await;
         self.ensure_group(&mut inner, group, partition).await?;
         self.check_session(&inner, group, partition, generation)?;
+        self.check_not_expired(offset, partition).await?;
         self.sweep_locked(&mut inner, group, partition, self.now_ms())
             .await?;
         let pending = {
@@ -1600,6 +1679,7 @@ impl ConsumerCoordinator {
                 return Err(CoordinatorError::InvalidDelivery);
             }
         };
+        self.touch_activity(&mut inner, group, partition);
         let mut payload = Vec::new();
         group_payload(
             &mut payload,
@@ -1649,6 +1729,7 @@ impl ConsumerCoordinator {
         let mut inner = self.inner.lock().await;
         self.ensure_group(&mut inner, group, partition).await?;
         self.check_session(&inner, group, partition, generation)?;
+        self.check_not_expired(offset, partition).await?;
         self.sweep_locked(&mut inner, group, partition, self.now_ms())
             .await?;
         let pending = {
@@ -1673,6 +1754,7 @@ impl ConsumerCoordinator {
                 return Err(CoordinatorError::InvalidDelivery);
             }
         };
+        self.touch_activity(&mut inner, group, partition);
         let reason = truncate_reason(reason);
         if let Some(metrics) = &self.metrics {
             metrics.inc(&metrics.consumer_nacks);

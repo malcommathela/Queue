@@ -7,7 +7,8 @@ use crate::netproto::{
     encode_delivery_response, encode_join_ack, encode_produce_ack, parse_commit,
     parse_delivery_ack, parse_delivery_nack, parse_fetch, parse_join_group, parse_produce,
     parse_reliable_fetch, read_v2_frame, ProduceAck, ACK_ERROR, DELIVERY_DEAD_LETTERED,
-    DELIVERY_DUPLICATE, DELIVERY_ERROR, DELIVERY_INVALID, DELIVERY_OK, DELIVERY_STALE_SESSION,
+    DELIVERY_DUPLICATE, DELIVERY_ERROR, DELIVERY_INVALID, DELIVERY_OFFSET_EXPIRED, DELIVERY_OK,
+    DELIVERY_STALE_SESSION,
     MAX_V2_BODY, OP_COMMIT_OFFSET, OP_DELIVERY_ACK, OP_DELIVERY_ACK_RESPONSE, OP_DELIVERY_NACK,
     OP_DELIVERY_NACK_RESPONSE, OP_FETCH, OP_JOIN_GROUP, OP_PRODUCE, OP_RELIABLE_FETCH,
     OP_RELIABLE_FETCH_RESPONSE,
@@ -416,6 +417,7 @@ fn delivery_status(error: &CoordinatorError) -> u8 {
         CoordinatorError::StaleSession => DELIVERY_STALE_SESSION,
         CoordinatorError::InvalidDelivery => DELIVERY_INVALID,
         CoordinatorError::DuplicateDelivery => DELIVERY_DUPLICATE,
+        CoordinatorError::OffsetExpired { .. } => DELIVERY_OFFSET_EXPIRED,
         _ => DELIVERY_ERROR,
     }
 }
@@ -741,6 +743,9 @@ async fn handle_v2_fetch(broker: &V2Broker, body: &[u8]) -> Result<Vec<u8>, Stri
         offset => LogOffset(offset),
     };
     let visible_end = broker.visibility.visible_end(partition);
+    let retained = crate::storage::retained_start(&broker.storage_root, partition)
+        .await
+        .map_err(|e| e.to_string())?;
     let mut out = Vec::with_capacity(5 + 4 + 8 + 4);
     out.push(crate::netproto::OP_FETCH_RESPONSE);
     // Placeholder for length; patched after records are encoded.
@@ -751,7 +756,16 @@ async fn handle_v2_fetch(broker: &V2Broker, body: &[u8]) -> Result<Vec<u8>, Stri
     out.extend_from_slice(&[0u8; 4]); // record_count placeholder
     let mut next_offset = start;
     let mut count: u32 = 0;
-    if start < visible_end {
+    if start < retained {
+        tracing::warn!(
+            partition = partition_id,
+            requested = start.0,
+            retained_start = retained.0,
+            visible_end = visible_end.0,
+            "fetch offset expired by retention"
+        );
+        next_offset = retained;
+    } else if start < visible_end {
         let mut reader = LogReader::open(
             &broker.storage_root,
             partition,
