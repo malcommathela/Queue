@@ -121,7 +121,9 @@ async fn main() -> io::Result<()> {
                     "QUNE_CLUSTER_NODE_ID not in QUNE_CLUSTER_PEERS",
                 ));
             }
-            let rpc_addr = peers.get(&node_id).cloned().unwrap();
+            let rpc_addr = env_value("QUNE_CLUSTER_RPC_ADDR")
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| peers.get(&node_id).cloned().unwrap());
             let init = env_value("QUNE_CLUSTER_INITIALIZE")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false);

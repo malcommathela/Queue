@@ -189,12 +189,30 @@ impl ClusterNode {
     }
 
     pub async fn propose(&self, request: ReplRequest) -> Result<ReplResponse, String> {
-        let response = self
-            .raft
-            .client_write(request)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(response.data)
+        // Right after an election the Raft core can transiently reject
+        // client_write ("has to forward request to: None") before the
+        // new leader is fully established. Retrying briefly turns that
+        // race into a normal commit instead of killing the dispatcher
+        // coordinator (which would drop the producer reply and burn
+        // the producer sequence). Bounded: ~5s, then surface the error.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut attempt = 0u32;
+        loop {
+            attempt += 1;
+            match self.raft.client_write(request.clone()).await {
+                Ok(response) => return Ok(response.data),
+                Err(e) => {
+                    if attempt == 1 {
+                        tracing::debug!(attempt, error = %e, "propose client_write failed, retrying");
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(e.to_string());
+                    }
+                    let backoff = Duration::from_millis(50u64 << attempt.min(4));
+                    tokio::time::sleep(backoff).await;
+                }
+            }
+        }
     }
 
     pub async fn replicated_visible_end(&self, partition: PartitionId) -> u64 {
@@ -293,7 +311,13 @@ impl crate::dispatcher::ProduceReplicator for ClusterNode {
         work: crate::dispatcher::ProduceWork,
     ) -> std::pin::Pin<
         Box<
-            dyn std::future::Future<Output = Result<u64, crate::storage::StorageError>> + Send + 'a,
+            dyn std::future::Future<
+                    Output = Result<
+                        crate::dispatcher::ReplicatedProduce,
+                        crate::storage::StorageError,
+                    >,
+                > + Send
+                + 'a,
         >,
     > {
         Box::pin(async move {
@@ -308,7 +332,15 @@ impl crate::dispatcher::ProduceReplicator for ClusterNode {
                 .await
                 .map_err(|e| crate::storage::StorageError::Io(std::io::Error::other(e)))?;
             match response {
-                ReplResponse::Produce { sequence, .. } => Ok(sequence),
+                ReplResponse::Produce {
+                    sequence,
+                    offset,
+                    duplicate,
+                } => Ok(crate::dispatcher::ReplicatedProduce {
+                    sequence,
+                    offset: crate::storage::LogOffset(offset),
+                    duplicate,
+                }),
                 ReplResponse::Ok => Err(crate::storage::StorageError::Io(std::io::Error::other(
                     "unexpected replication response",
                 ))),

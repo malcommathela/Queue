@@ -99,6 +99,21 @@ fn reconcile_truncates_divergent_tail_and_rejects_stale_term() {
     assert_eq!(extended, vec![1, 1, 2, 4, 4, 5]);
 }
 
+#[test]
+fn reconcile_preserves_matching_suffix_on_empty_and_prefix_appends() {
+    let follower = [1u64, 1, 2, 2, 3];
+    let out = reconcile_append(&follower, 5, 5, 3, 2, &[]).unwrap();
+    assert_eq!(out, vec![1, 1, 2, 2, 3]);
+    let out = reconcile_append(&follower, 5, 5, 3, 2, &[2, 3]).unwrap();
+    assert_eq!(out, vec![1, 1, 2, 2, 3]);
+    let out = reconcile_append(&follower, 5, 5, 3, 2, &[2, 9]).unwrap();
+    assert_eq!(out, vec![1, 1, 2, 2, 9]);
+    let out = reconcile_append(&follower, 5, 5, 1, 1, &[1]).unwrap();
+    assert_eq!(out, vec![1, 1, 2, 2, 3]);
+    let out = reconcile_append(&follower, 5, 5, 5, 3, &[4, 4]).unwrap();
+    assert_eq!(out, vec![1, 1, 2, 2, 3, 4, 4]);
+}
+
 #[tokio::test]
 async fn vote_state_persists_and_corruption_fails_closed() {
     let dir = temp_dir("vote-state");

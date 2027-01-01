@@ -176,7 +176,23 @@ pub trait ProduceReplicator: Send + Sync {
     fn replicate<'a>(
         &'a self,
         work: ProduceWork,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<u64, StorageError>> + Send + 'a>>;
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<ReplicatedProduce, StorageError>> + Send + 'a>,
+    >;
+}
+
+/// Authoritative result returned by replication. In cluster mode the
+/// Raft state machine assigns both the global sequence and the
+/// per-partition offset during apply; the lane's provisional values are
+/// only an admission-ordering device and must not be echoed to clients.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReplicatedProduce {
+    pub sequence: u64,
+    pub offset: LogOffset,
+    /// True when the replicator/state machine found this
+    /// (producer_id, producer_seq) already applied and returned the
+    /// original sequence without appending again.
+    pub duplicate: bool,
 }
 
 impl std::fmt::Debug for DispatcherConfig {
@@ -463,13 +479,13 @@ async fn supervise(
 /// coordinator machinery).
 async fn replicate_retired(
     replication: &Arc<dyn ProduceReplicator>,
-    retired: &[Retired],
+    retired: &mut [Retired],
 ) -> Result<(), DispatchError> {
-    for one in retired {
+    for one in retired.iter_mut() {
         let (key, value) = one.payload.clone().ok_or_else(|| {
             StorageError::Io(std::io::Error::other("replication payload missing"))
         })?;
-        let replicated = replication
+        let result = replication
             .replicate(ProduceWork {
                 sequence: one.sequence,
                 partition: one.completion.partition,
@@ -479,11 +495,15 @@ async fn replicate_retired(
                 producer: one.producer,
             })
             .await?;
-        if replicated != one.sequence {
-            return Err(
-                StorageError::Io(std::io::Error::other("replicated sequence mismatch")).into(),
-            );
-        }
+        // The replicator/state machine is authoritative. After a failover
+        // on a node that followed under a previous leader, the local lane
+        // sequence can lag the applied watermark; rejecting the (correct)
+        // replicated sequence here would drop the ack, burn the producer
+        // sequence, and kill the coordinator. Adopt the replicated
+        // sequence/offset for dedup, visibility and the client ack.
+        one.sequence = result.sequence;
+        one.completion.visible_end = result.offset.inc();
+        one.duplicate = result.duplicate;
     }
     Ok(())
 }
@@ -685,7 +705,7 @@ pub fn spawn_dispatcher_v2_supervised(
                     }
                     if !retired_now.is_empty() {
                         if let Some(replication) = &coordinator_replication {
-                            replicate_retired(replication, &retired_now).await?;
+                            replicate_retired(replication, &mut retired_now).await?;
                         } else {
                             // 1) durable commit of the records themselves
                             let entries: Vec<_> =
@@ -739,7 +759,7 @@ pub fn spawn_dispatcher_v2_supervised(
                             if let Some(resp) = one.resp {
                                 let _ = resp.send(IngressAck {
                                     global_sequence: one.sequence,
-                                    status: 0,
+                                    status: u8::from(one.duplicate),
                                 });
                             }
                         }
@@ -752,9 +772,9 @@ pub fn spawn_dispatcher_v2_supervised(
                         let mut guard = lock_buffer(&coordinator_buffer);
                         guard.retire_next()
                     };
-                    let Some(one) = next else { break };
+                    let Some(mut one) = next else { break };
                     if let Some(replication) = &coordinator_replication {
-                        replicate_retired(replication, std::slice::from_ref(&one)).await?;
+                        replicate_retired(replication, std::slice::from_mut(&mut one)).await?;
                     } else {
                         let entry = JournalEntry::from(&one);
                         journal.append_batch(std::slice::from_ref(&entry)).await?;
@@ -777,7 +797,7 @@ pub fn spawn_dispatcher_v2_supervised(
                     if let Some(resp) = one.resp {
                         let _ = resp.send(IngressAck {
                             global_sequence: one.sequence,
-                            status: 0,
+                            status: u8::from(one.duplicate),
                         });
                     }
                     retired_total += 1;
@@ -1017,7 +1037,7 @@ fn spawn_pipeline(
                     }
                     if !retired_now.is_empty() {
                         if let Some(replication) = &coordinator_replication {
-                            replicate_retired(replication, &retired_now).await?;
+                            replicate_retired(replication, &mut retired_now).await?;
                         } else {
                             let entries: Vec<_> =
                                 retired_now.iter().map(JournalEntry::from).collect();
@@ -1074,9 +1094,9 @@ fn spawn_pipeline(
                         let mut guard = lock_buffer(&coordinator_buffer);
                         guard.retire_next()
                     };
-                    let Some(one) = next else { break };
+                    let Some(mut one) = next else { break };
                     if let Some(replication) = &coordinator_replication {
-                        replicate_retired(replication, std::slice::from_ref(&one)).await?;
+                        replicate_retired(replication, std::slice::from_mut(&mut one)).await?;
                     } else {
                         let entry = JournalEntry::from(&one);
                         journal.append_batch(std::slice::from_ref(&entry)).await?;

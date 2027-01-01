@@ -1,5 +1,5 @@
 //! Failure-injection tests over real broker processes (#33).
-#![allow(unused)]
+#![allow(unused, clippy::needless_range_loop)]
 mod multi_process_harness;
 use multi_process_harness::Harness;
 use qune::netproto::*;

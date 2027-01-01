@@ -83,8 +83,29 @@ pub fn reconcile_append(
         return Err(follower_terms.len() as u64);
     }
     check_append(follower_terms, prev_index, prev_term)?;
+    // Raft log-matching: keep prefix through prev_index, keep existing
+    // entries whose terms match the incoming batch (empty heartbeat or
+    // delayed matching append must not truncate a valid suffix).
+    // Truncate only at the first conflicting term, then append rest.
     let mut out: Vec<u64> = follower_terms[..prev_index as usize].to_vec();
-    out.extend_from_slice(new_terms);
+    let mut diverged = false;
+    for (i, term) in new_terms.iter().enumerate() {
+        let pos = prev_index as usize + i;
+        if pos < follower_terms.len() && follower_terms[pos] == *term {
+            out.push(*term);
+            continue;
+        }
+        out.extend_from_slice(&new_terms[i..]);
+        diverged = true;
+        break;
+    }
+    if !diverged {
+        // Batch fully matched (or empty): preserve any suffix beyond it.
+        let covered = prev_index as usize + new_terms.len();
+        if covered < follower_terms.len() {
+            out.extend_from_slice(&follower_terms[covered..]);
+        }
+    }
     Ok(out)
 }
 
