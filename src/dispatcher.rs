@@ -479,6 +479,8 @@ pub fn spawn_dispatcher_v2_supervised(
                 "commit journal recovered"
             );
             visibility.seed_from_journal(&journal);
+            crate::storage::load_or_init_partition_count(&config.storage_root, config.lane_count)
+                .await?;
             let start_sequence = match journal.watermark() {
                 None => 0,
                 Some(watermark) => watermark
@@ -792,6 +794,8 @@ fn spawn_pipeline(
                 "commit journal recovered"
             );
             visibility.seed_from_journal(&journal);
+            crate::storage::load_or_init_partition_count(&config.storage_root, config.lane_count)
+                .await?;
             let start_sequence = match journal.watermark() {
                 None => 0,
                 Some(watermark) => watermark

@@ -1,15 +1,17 @@
 use crate::commit::{DurableVisibility, IngressAck, IngressMessage};
 use crate::consumer::{load_committed, persist_committed, GroupId, VisibilityBoundary};
-use crate::consumer_coordinator::{ConsumerCoordinator, CoordinatorError};
+use crate::consumer_coordinator::{ConsumerCoordinator, CoordinatorError, MemberId};
 use crate::frame::{read_frame, FrameError, FrameLimits, RawMessage};
 use crate::metrics::Metrics;
 use crate::netproto::{
-    encode_delivery_response, encode_join_ack, encode_produce_ack, parse_commit,
-    parse_delivery_ack, parse_delivery_nack, parse_fetch, parse_join_group, parse_produce,
-    parse_reliable_fetch, read_v2_frame, ProduceAck, ACK_ERROR, DELIVERY_DEAD_LETTERED,
-    DELIVERY_DUPLICATE, DELIVERY_ERROR, DELIVERY_INVALID, DELIVERY_OFFSET_EXPIRED, DELIVERY_OK,
-    DELIVERY_STALE_SESSION, MAX_V2_BODY, OP_COMMIT_OFFSET, OP_DELIVERY_ACK,
-    OP_DELIVERY_ACK_RESPONSE, OP_DELIVERY_NACK, OP_DELIVERY_NACK_RESPONSE, OP_FETCH, OP_JOIN_GROUP,
+    encode_delivery_response, encode_group_response, encode_join_ack, encode_produce_ack,
+    parse_commit, parse_delivery_ack, parse_delivery_nack, parse_fetch, parse_heartbeat,
+    parse_join_group, parse_join_group_v2, parse_produce, parse_reliable_fetch, read_v2_frame,
+    ProduceAck, ACK_ERROR, DELIVERY_DEAD_LETTERED, DELIVERY_DUPLICATE, DELIVERY_ERROR,
+    DELIVERY_INVALID, DELIVERY_OFFSET_EXPIRED, DELIVERY_OK, DELIVERY_STALE_SESSION, MAX_V2_BODY,
+    OP_COMMIT_OFFSET, OP_DELIVERY_ACK, OP_DELIVERY_ACK_RESPONSE, OP_DELIVERY_NACK,
+    OP_DELIVERY_NACK_RESPONSE, OP_FETCH, OP_HEARTBEAT, OP_HEARTBEAT_RESPONSE, OP_JOIN_GROUP,
+    OP_JOIN_GROUP_V2, OP_JOIN_GROUP_V2_RESPONSE, OP_LEAVE_GROUP, OP_LEAVE_GROUP_RESPONSE,
     OP_PRODUCE, OP_RELIABLE_FETCH, OP_RELIABLE_FETCH_RESPONSE,
 };
 use crate::storage::{LogOffset, LogReader, PartitionId, SegmentConfig};
@@ -192,10 +194,21 @@ where
         .as_ref()
         .and_then(|broker| broker.coordinator.clone());
     let mut sessions: Vec<(GroupId, PartitionId, u64)> = Vec::new();
-    let result =
-        handle_v2_connection_inner(reader, writer, legacy_tx, config, shutdown, &mut sessions)
-            .await;
+    let mut group_sessions: Vec<(GroupId, MemberId, u64)> = Vec::new();
+    let result = handle_v2_connection_inner(
+        reader,
+        writer,
+        legacy_tx,
+        config,
+        shutdown,
+        &mut sessions,
+        &mut group_sessions,
+    )
+    .await;
     if let Some(coordinator) = coordinator {
+        for (group, member_id, epoch) in group_sessions {
+            let _ = coordinator.leave_group(&group, &member_id, epoch).await;
+        }
         for (group, partition, generation) in sessions {
             let _ = coordinator
                 .release_session(&group, partition, generation)
@@ -212,6 +225,7 @@ async fn handle_v2_connection_inner<R, W>(
     config: ServerConfig,
     mut shutdown: watch::Receiver<bool>,
     sessions: &mut Vec<(GroupId, PartitionId, u64)>,
+    group_sessions: &mut Vec<(GroupId, MemberId, u64)>,
 ) -> Result<u64, FrameError>
 where
     R: AsyncRead + Unpin,
@@ -355,6 +369,28 @@ where
                         return Ok(handled);
                     }
                 }
+                OP_JOIN_GROUP_V2 => {
+                    handled += 1;
+                    let bytes =
+                        handle_join_group_v2(&broker, &frame.body, sessions, group_sessions).await;
+                    if writer.write_all(&bytes).await.is_err() {
+                        return Ok(handled);
+                    }
+                }
+                OP_HEARTBEAT => {
+                    handled += 1;
+                    let bytes = handle_heartbeat(&broker, &frame.body, sessions).await;
+                    if writer.write_all(&bytes).await.is_err() {
+                        return Ok(handled);
+                    }
+                }
+                OP_LEAVE_GROUP => {
+                    handled += 1;
+                    let bytes = handle_leave_group(&broker, &frame.body).await;
+                    if writer.write_all(&bytes).await.is_err() {
+                        return Ok(handled);
+                    }
+                }
                 _ => {
                     if let Some(m) = &metrics {
                         m.inc(&m.frames_rejected);
@@ -408,6 +444,9 @@ fn is_v2_opcode(byte: u8) -> bool {
             | OP_RELIABLE_FETCH
             | OP_DELIVERY_ACK
             | OP_DELIVERY_NACK
+            | OP_JOIN_GROUP_V2
+            | OP_HEARTBEAT
+            | OP_LEAVE_GROUP
     )
 }
 
@@ -454,6 +493,112 @@ async fn handle_join_group(
         Err(error) => {
             tracing::warn!(error = %error, "join-group failed");
             encode_join_ack(partition_id, 0, 0, DELIVERY_ERROR)
+        }
+    }
+}
+
+async fn handle_join_group_v2(
+    broker: &V2Broker,
+    body: &[u8],
+    sessions: &mut Vec<(GroupId, PartitionId, u64)>,
+    group_sessions: &mut Vec<(GroupId, MemberId, u64)>,
+) -> Vec<u8> {
+    let parsed = match parse_join_group_v2(body) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            tracing::warn!(error = %error, "invalid join-group-v2 frame");
+            return encode_group_response(OP_JOIN_GROUP_V2_RESPONSE, 0, &[], DELIVERY_ERROR);
+        }
+    };
+    let (partition_count, member_name, group_name) = parsed;
+    let (Ok(group), Ok(member_id)) = (GroupId::new(&group_name), MemberId::new(&member_name))
+    else {
+        return encode_group_response(OP_JOIN_GROUP_V2_RESPONSE, 0, &[], DELIVERY_ERROR);
+    };
+    let Some(coordinator) = &broker.coordinator else {
+        return encode_group_response(OP_JOIN_GROUP_V2_RESPONSE, 0, &[], DELIVERY_ERROR);
+    };
+    let partitions: Vec<PartitionId> = (0..partition_count).map(PartitionId).collect();
+    match coordinator
+        .join_group(&group, &member_id, &partitions)
+        .await
+    {
+        Ok(outcome) => {
+            let owned: Vec<u32> = outcome.owned.iter().map(|(p, _)| p.0).collect();
+            for (partition, generation) in &outcome.owned {
+                sessions.push((group.clone(), *partition, *generation));
+            }
+            group_sessions.push((group, member_id, outcome.epoch));
+            encode_group_response(
+                OP_JOIN_GROUP_V2_RESPONSE,
+                outcome.epoch,
+                &owned,
+                DELIVERY_OK,
+            )
+        }
+        Err(error) => {
+            let status = delivery_status(&error);
+            encode_group_response(OP_JOIN_GROUP_V2_RESPONSE, 0, &[], status)
+        }
+    }
+}
+
+async fn handle_heartbeat(
+    broker: &V2Broker,
+    body: &[u8],
+    sessions: &mut Vec<(GroupId, PartitionId, u64)>,
+) -> Vec<u8> {
+    let parsed = match parse_heartbeat(body) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            tracing::warn!(error = %error, "invalid heartbeat frame");
+            return encode_group_response(OP_HEARTBEAT_RESPONSE, 0, &[], DELIVERY_ERROR);
+        }
+    };
+    let (epoch, member_name, group_name) = parsed;
+    let (Ok(group), Ok(member_id)) = (GroupId::new(&group_name), MemberId::new(&member_name))
+    else {
+        return encode_group_response(OP_HEARTBEAT_RESPONSE, 0, &[], DELIVERY_ERROR);
+    };
+    let Some(coordinator) = &broker.coordinator else {
+        return encode_group_response(OP_HEARTBEAT_RESPONSE, 0, &[], DELIVERY_ERROR);
+    };
+    match coordinator.heartbeat(&group, &member_id, epoch).await {
+        Ok(outcome) => {
+            let owned: Vec<u32> = outcome.owned.iter().map(|(p, _)| p.0).collect();
+            for (partition, generation) in &outcome.owned {
+                sessions.push((group.clone(), *partition, *generation));
+            }
+            encode_group_response(OP_HEARTBEAT_RESPONSE, outcome.epoch, &owned, DELIVERY_OK)
+        }
+        Err(error) => {
+            let status = delivery_status(&error);
+            encode_group_response(OP_HEARTBEAT_RESPONSE, 0, &[], status)
+        }
+    }
+}
+
+async fn handle_leave_group(broker: &V2Broker, body: &[u8]) -> Vec<u8> {
+    let parsed = match parse_heartbeat(body) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            tracing::warn!(error = %error, "invalid leave-group frame");
+            return encode_group_response(OP_LEAVE_GROUP_RESPONSE, 0, &[], DELIVERY_ERROR);
+        }
+    };
+    let (epoch, member_name, group_name) = parsed;
+    let (Ok(group), Ok(member_id)) = (GroupId::new(&group_name), MemberId::new(&member_name))
+    else {
+        return encode_group_response(OP_LEAVE_GROUP_RESPONSE, 0, &[], DELIVERY_ERROR);
+    };
+    let Some(coordinator) = &broker.coordinator else {
+        return encode_group_response(OP_LEAVE_GROUP_RESPONSE, 0, &[], DELIVERY_ERROR);
+    };
+    match coordinator.leave_group(&group, &member_id, epoch).await {
+        Ok(()) => encode_group_response(OP_LEAVE_GROUP_RESPONSE, epoch, &[], DELIVERY_OK),
+        Err(error) => {
+            let status = delivery_status(&error);
+            encode_group_response(OP_LEAVE_GROUP_RESPONSE, 0, &[], status)
         }
     }
 }

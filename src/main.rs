@@ -105,6 +105,8 @@ async fn main() -> io::Result<()> {
         max_in_flight: env_usize("QUNE_CONSUMER_MAX_IN_FLIGHT")
             .unwrap_or(ConsumerConfig::default().max_in_flight),
         journal_compact_bytes: ConsumerConfig::default().journal_compact_bytes,
+        member_lease_ms: env_u64("QUNE_CONSUMER_MEMBER_LEASE_MS")
+            .unwrap_or(ConsumerConfig::default().member_lease_ms),
     };
     let visibility_for_coordinator: Arc<dyn VisibilityBoundary> = visibility.clone();
     let coordinator = Arc::new(

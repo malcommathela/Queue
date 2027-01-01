@@ -36,6 +36,7 @@ fn consumer_config() -> ConsumerConfig {
         max_retry_delay_ms: 1000,
         max_in_flight: 16,
         journal_compact_bytes: 1 << 20,
+        member_lease_ms: 10_000,
     }
 }
 
