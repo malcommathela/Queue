@@ -117,6 +117,51 @@ synced.
     sequence boundary: entries before it route by the old epoch, entries
     after by the new one. No entry may be routed by two epochs.
 
+## 0. Library evaluation and selection (Phase 0, Issue #28 follow-up)
+
+Evaluated against the current stable releases inspectable from
+crates.io at the time of writing (versions/licenses below are from
+`cargo info`, trait surfaces from the published crate sources):
+
+| Criterion | OpenRaft 0.10.2 (databendlabs) | raft-rs 0.7.0 (tikv) |
+| --------- | ------------------------------ | -------------------- |
+| Model | Managed async node (`Raft::new`, `client_write`, `initialize`, leadership APIs); core tasks owned by the library | Stateless engine (`RawNode`): caller drives tick/step/message routing and persistence themselves |
+| Runtime fit | Tokio-native (`openraft-rt-tokio`), matches our runtime | Runtime-agnostic; glue (timers, IO loops) is ours |
+| Storage contract | Explicit traits: `RaftLogStorage` (append with flush callback, vote/comitted persistence, truncate, purge), `RaftLogReader`, `RaftStateMachine` (streaming apply with responders), snapshot builder/install | Engine emits `Storage` intentions via `Ready`; caller persists log+hardstate atomically — more freedom, more ways to get atomicity wrong |
+| Snapshots | First-class snapshot builder/install + `SnapshotPolicy`; snapshot data type is application-owned (fits segment-file bundles) | Caller-designed snapshot/state-machine sync (raft-proto snapshots) |
+| Membership | Built-in majority `Membership`/`ChangeMembers`, joint-consensus edits via API | Engine-level conf changes; membership logic largely caller-owned |
+| Transport | `RaftNetworkFactory` + v2 streaming RPC traits (`NetAppend`, `NetVote`, snapshot transfer) we must implement (e.g. over TCP) | Transport entirely caller-owned (protobuf codec by default) |
+| Testing | `testing` module/runtime suites in-crate | Extensive engine tests upstream; integration harness is caller's |
+| License / MSRV | MIT OR Apache-2.0; rust-version 1.88 (our toolchain is newer) | Apache-2.0; rust-version unspecified in metadata |
+| Maintenance signal | Active 0.10 line from Databend; current stable 0.10.2 | Long-lived TikV project; 0.7 line moves more slowly (engine stability over feature churn) |
+
+**Selection: OpenRaft.** Deciding factors for this codebase: (1) the
+managed node API owns election timers, replication tasks, and commit
+pipelining — exactly the parts a home-grown or engine-driven
+integration is most likely to get subtly wrong; (2) its storage traits
+map directly onto our durable files (append+flush-callback over a
+framed payload log, vote persistence over our atomic metadata pattern,
+truncate/purge over segment-aware truncation); (3) `client_write`
+returns after commit+apply, which is precisely our ack gate; (4) our
+single-sequencer dispatcher maps onto one leader-appended log with no
+multi-writer reconciliation. Costs accepted: a large trait surface to
+implement correctly (log reader/storage, state machine, snapshot
+builder, network factory + RPC server), an API that is still moving in
+0.10.x (pin the version), and snapshot/restore design for segment
+files (see §5).
+
+raft-rs remains a credible fallback if OpenRaft’s managed model fights
+the dispatcher integration, at the price of owning the engine loop,
+message routing between processes, and hardstate/log atomicity.
+
+**Resolution of the earlier recommendation conflict:** §3 previously
+left “Raft library preferred, home-grown acceptable as stepping stone”
+open. That is now resolved: **home-grown consensus is rejected for any
+production path.** The pure functions in `src/replication.rs` are kept
+only as an executable specification/test oracle for the election and
+reconciliation rules; they are not wired into any node path and must
+not be presented as a consensus implementation.
+
 ## 3. Options evaluated
 
 ### A. Raft-as-a-library (recommended if this proceeds)
@@ -159,10 +204,62 @@ Simplest, but acks are leader-local: RPO > 0 on leader loss. Rejected
 as the default; acceptable only as an explicitly labelled durability
 mode, never described as HA.
 
-**Decision:** pursue A (Raft library) for any production claim; B’s
-pure core in `src/replication.rs` serves as the executable spec for the
-election/reconciliation rules and regression tests either way. No
-option is implemented beyond that core in this change.
+**Decision (resolved in §0):** pursue A with **OpenRaft** for any
+production claim. B’s pure core in `src/replication.rs` is retained
+only as an executable spec/regression oracle; it is not a consensus
+implementation and must not be wired into a node path. No option is
+implemented beyond that core in this change.
+
+## 5. Integration design (how OpenRaft would map onto Qune)
+
+1. **Payload log = Raft log.** Entry payload is a versioned enum:
+   `Produce { partition_hint, key, value, producer }` and
+   `Consumer { journal_frame_bytes }` / `Dlq { frame_bytes }` for §2.9.
+   Global sequence and per-partition offset are assigned **at apply
+   time** by the state machine (log order = global order), so failover
+   cannot reuse them. `RaftLogStorage` persists entries in a framed
+   append-only file per node (term/index from OpenRaft’s `Entry`),
+   with the same torn-tail/mid-file-corruption rules as existing
+   journals; `save_vote` persists OpenRaft’s `Vote` atomically
+   (temp+sync+rename, like our metadata files).
+2. **State machine = existing durable apply path.** `apply()` batches:
+   append records to per-partition `SegmentedLog`s, sync segments and
+   sequence checkpoints once per batch, append the corresponding
+   commit-journal entries, sync, then respond per entry (the
+   `client_write` ack gate). Consumer entries append their framed bytes
+   to the consumer journal (and DLQ entries to the DLQ file) and sync;
+   the live coordinator is (re)loaded from those files whenever this
+   node is leader (see §2.9). Snapshot data bundles segment files +
+   journals + applied watermark + membership; install writes them
+   atomically before publishing, mirroring retention-manifest recovery.
+3. **Transport.** Node-to-node RPC over TCP with length-prefixed
+   serialized OpenRaft v2 RPC types: append (streaming), vote, install
+   snapshot, transfer-leader. One connection per peer, requests
+   pipelined by OpenRaft’s replication tasks; no per-record connection
+   setup on the produce path (batching stays in the leader’s apply
+   pipeline and OpenRaft’s replication).
+4. **Supervision.** Leadership/quorum state feeds `PipelineHealth`:
+   Ready iff (leader with quorum) or (single-node mode); loss of quorum
+   or step-down marks Unhealthy and stops admission — same fail-stop
+   semantics as storage failures today. Cluster mode is opt-in via
+   node-id/peer configuration; unset ⇒ today’s single-node behaviour
+   byte-for-byte.
+5. **Retention.** Gate becomes `min(local visible_end,
+   replication-committed per-partition end from applied state)`;
+   manifests/checkpoints on followers are derived by apply/recovery,
+   never independently deleted ahead of the watermark.
+6. **Expansion.** Routing epoch is a membership/config entry in the log;
+   partition-count changes take effect at an exact log index (§2.11).
+   The current fail-closed partition-count guard remains until that
+   lands.
+
+## 6. Landing order (each step gated on its tests)
+
+#30 payload log store + state-machine apply + recovery/catch-up tests
+(in-process cluster first) → #31 TCP transport + cluster config +
+supervision → #32 consumer/DLQ/membership replication + retention
+watermark → #33 multi-process harness proving §4. No step may claim
+HA; the claim unlocks only when #33 passes against real processes.
 
 ## 4. Failure matrix (required scenarios → contract behaviour)
 
