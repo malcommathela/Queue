@@ -1,6 +1,7 @@
 pub mod batching;
 pub mod commit;
 pub mod consumer;
+pub mod consumer_coordinator;
 pub mod dispatcher;
 pub mod frame;
 pub mod metrics;

@@ -53,6 +53,20 @@ pub struct Metrics {
     pub journal_batch_records_total: AtomicU64,
     pub lane_batch_size_hist: [AtomicU64; BATCH_BUCKETS],
     pub journal_batch_size_hist: [AtomicU64; BATCH_BUCKETS],
+    pub consumer_delivered: AtomicU64,
+    pub consumer_acks: AtomicU64,
+    pub consumer_nacks: AtomicU64,
+    pub consumer_redeliveries: AtomicU64,
+    pub consumer_expired: AtomicU64,
+    pub consumer_retry_attempts: AtomicU64,
+    pub consumer_dlq_writes: AtomicU64,
+    pub consumer_dlq_failures: AtomicU64,
+    pub consumer_fencing_failures: AtomicU64,
+    pub consumer_duplicate_acks: AtomicU64,
+    pub consumer_invalid_deliveries: AtomicU64,
+    pub consumer_session_joins: AtomicU64,
+    pub consumer_committed_advancement: AtomicU64,
+    pub consumer_in_flight: AtomicU64,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -76,6 +90,20 @@ pub struct MetricsSnapshot {
     pub fetch_requests: u64,
     pub fetch_records_served: u64,
     pub pipeline_failures: u64,
+    pub consumer_delivered: u64,
+    pub consumer_acks: u64,
+    pub consumer_nacks: u64,
+    pub consumer_redeliveries: u64,
+    pub consumer_expired: u64,
+    pub consumer_retry_attempts: u64,
+    pub consumer_dlq_writes: u64,
+    pub consumer_dlq_failures: u64,
+    pub consumer_fencing_failures: u64,
+    pub consumer_duplicate_acks: u64,
+    pub consumer_invalid_deliveries: u64,
+    pub consumer_session_joins: u64,
+    pub consumer_committed_advancement: u64,
+    pub consumer_in_flight: u64,
 }
 
 impl Default for Metrics {
@@ -117,6 +145,20 @@ impl Default for Metrics {
             journal_batch_records_total: AtomicU64::new(0),
             lane_batch_size_hist: std::array::from_fn(|_| AtomicU64::new(0)),
             journal_batch_size_hist: std::array::from_fn(|_| AtomicU64::new(0)),
+            consumer_delivered: AtomicU64::new(0),
+            consumer_acks: AtomicU64::new(0),
+            consumer_nacks: AtomicU64::new(0),
+            consumer_redeliveries: AtomicU64::new(0),
+            consumer_expired: AtomicU64::new(0),
+            consumer_retry_attempts: AtomicU64::new(0),
+            consumer_dlq_writes: AtomicU64::new(0),
+            consumer_dlq_failures: AtomicU64::new(0),
+            consumer_fencing_failures: AtomicU64::new(0),
+            consumer_duplicate_acks: AtomicU64::new(0),
+            consumer_invalid_deliveries: AtomicU64::new(0),
+            consumer_session_joins: AtomicU64::new(0),
+            consumer_committed_advancement: AtomicU64::new(0),
+            consumer_in_flight: AtomicU64::new(0),
         }
     }
 }
@@ -275,6 +317,76 @@ impl Metrics {
                 "Fatal pipeline failures (unhealthy when > 0)",
                 s.pipeline_failures,
             ),
+            (
+                "chronos_consumer_delivered_total",
+                "Records delivered to consumers",
+                s.consumer_delivered,
+            ),
+            (
+                "chronos_consumer_acks_total",
+                "Deliveries acknowledged",
+                s.consumer_acks,
+            ),
+            (
+                "chronos_consumer_nacks_total",
+                "Deliveries negatively acknowledged",
+                s.consumer_nacks,
+            ),
+            (
+                "chronos_consumer_redeliveries_total",
+                "Deliveries that were retries (attempt > 1)",
+                s.consumer_redeliveries,
+            ),
+            (
+                "chronos_consumer_expired_total",
+                "Deliveries expired by ack timeout",
+                s.consumer_expired,
+            ),
+            (
+                "chronos_consumer_retry_attempts_total",
+                "Deliveries scheduled for retry",
+                s.consumer_retry_attempts,
+            ),
+            (
+                "chronos_consumer_dlq_writes_total",
+                "Durable dead-letter writes",
+                s.consumer_dlq_writes,
+            ),
+            (
+                "chronos_consumer_dlq_failures_total",
+                "Failed dead-letter writes",
+                s.consumer_dlq_failures,
+            ),
+            (
+                "chronos_consumer_fencing_failures_total",
+                "Stale-session rejected operations",
+                s.consumer_fencing_failures,
+            ),
+            (
+                "chronos_consumer_duplicate_acks_total",
+                "Duplicate acknowledgements",
+                s.consumer_duplicate_acks,
+            ),
+            (
+                "chronos_consumer_invalid_deliveries_total",
+                "Invalid or stale delivery acknowledgements",
+                s.consumer_invalid_deliveries,
+            ),
+            (
+                "chronos_consumer_session_joins_total",
+                "Consumer session joins",
+                s.consumer_session_joins,
+            ),
+            (
+                "chronos_consumer_committed_advancement_total",
+                "Committed offset records advanced",
+                s.consumer_committed_advancement,
+            ),
+            (
+                "chronos_consumer_in_flight",
+                "Deliveries currently in flight",
+                s.consumer_in_flight,
+            ),
         ] {
             out.push_str(&format!(
                 "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {val}\n"
@@ -305,6 +417,22 @@ impl Metrics {
             fetch_requests: self.fetch_requests.load(Ordering::Relaxed),
             fetch_records_served: self.fetch_records_served.load(Ordering::Relaxed),
             pipeline_failures: self.pipeline_failures.load(Ordering::Relaxed),
+            consumer_delivered: self.consumer_delivered.load(Ordering::Relaxed),
+            consumer_acks: self.consumer_acks.load(Ordering::Relaxed),
+            consumer_nacks: self.consumer_nacks.load(Ordering::Relaxed),
+            consumer_redeliveries: self.consumer_redeliveries.load(Ordering::Relaxed),
+            consumer_expired: self.consumer_expired.load(Ordering::Relaxed),
+            consumer_retry_attempts: self.consumer_retry_attempts.load(Ordering::Relaxed),
+            consumer_dlq_writes: self.consumer_dlq_writes.load(Ordering::Relaxed),
+            consumer_dlq_failures: self.consumer_dlq_failures.load(Ordering::Relaxed),
+            consumer_fencing_failures: self.consumer_fencing_failures.load(Ordering::Relaxed),
+            consumer_duplicate_acks: self.consumer_duplicate_acks.load(Ordering::Relaxed),
+            consumer_invalid_deliveries: self.consumer_invalid_deliveries.load(Ordering::Relaxed),
+            consumer_session_joins: self.consumer_session_joins.load(Ordering::Relaxed),
+            consumer_committed_advancement: self
+                .consumer_committed_advancement
+                .load(Ordering::Relaxed),
+            consumer_in_flight: self.consumer_in_flight.load(Ordering::Relaxed),
         }
     }
 }
