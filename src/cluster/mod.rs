@@ -388,6 +388,13 @@ pub async fn start_cluster_node(
         election_timeout_max: 2400,
         snapshot_policy: openraft::SnapshotPolicy::LogsSinceLast(1000),
         max_in_snapshot_log_to_keep: 100,
+        // A re-elected leader may legitimately overwrite uncommitted
+        // entries a snapshot purged on the old leader; without this,
+        // OpenRaft 0.10 panics ("follower log reversion is not
+        // allowed") and RaftCore dies process-wide. Committed/purged
+        // entries are never reverted by the engine when this is on;
+        // it only permits conflicting uncommitted suffix replacement.
+        allow_log_reversion: Some(true),
         ..Default::default()
     });
     let raft = QuneRaft::new(

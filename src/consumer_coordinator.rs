@@ -1912,60 +1912,6 @@ impl ConsumerCoordinator {
         Ok(())
     }
 
-    /// Cluster failover reconciliation (leader-side, after replay).
-    /// Ensures every partition that has a group state is fenced and
-    /// inactive so stale in-flight deliveries from a previous leader
-    /// are revoked and the next join/fetch gets a fresh generation.
-    /// Single-node mode performs the equivalent at open() (all
-    /// sessions start inactive, in-flight -> Retry). Here the frames
-    /// are appended through the normal replicated path so followers
-    /// agree. Idempotent: partitions already inactive with no
-    /// in-flight deliveries are skipped (fencing bumps generation).
-    pub async fn reconcile_sessions_after_failover(&self) -> Result<(), CoordinatorError> {
-        let partitions: Vec<(GroupId, PartitionId)> = {
-            let inner = self.inner.lock().await;
-            inner
-                .groups
-                .iter()
-                .filter(|(_, s)| {
-                    s.session_active
-                        || s.pending
-                            .values()
-                            .any(|p| matches!(p.state, PendingState::InFlight { .. }))
-                })
-                .map(|(k, _)| k.clone())
-                .collect()
-        };
-        for (group, partition) in partitions {
-            let mut inner = self.inner.lock().await;
-            // Re-check under lock; a concurrent join may have fenced already.
-            let needs = inner
-                .groups
-                .get(&(group.clone(), partition))
-                .is_some_and(|s| {
-                    s.session_active
-                        || s.pending
-                            .values()
-                            .any(|p| matches!(p.state, PendingState::InFlight { .. }))
-                });
-            if !needs {
-                continue;
-            }
-            let generation = inner
-                .groups
-                .get(&(group.clone(), partition))
-                .expect("checked")
-                .generation;
-            if let Some(state) = inner.groups.get_mut(&(group.clone(), partition)) {
-                let now_ms = self.now_ms();
-                self.revoke_in_flight(state, now_ms);
-                state.session_active = false;
-            }
-            let _ = generation;
-        }
-        Ok(())
-    }
-
     pub async fn retention_pins(&self) -> Vec<(PartitionId, LogOffset)> {
         let inner = self.inner.lock().await;
         let mut pins: Vec<(PartitionId, LogOffset)> = inner

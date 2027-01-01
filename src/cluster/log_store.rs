@@ -263,6 +263,11 @@ impl RaftLogStorage<QuneTypeConfig> for FileLogStore {
         let total: u64 = inner.frame_lens.iter().map(|l| *l as u64).sum();
         inner.file.set_len(total).await?;
         inner.file.sync_all().await?;
+        // Keep the write cursor at EOF so later append()s land after
+        // the retained prefix (required after purge switched the
+        // handle out of OS append mode).
+        use tokio::io::AsyncSeekExt;
+        inner.file.seek(std::io::SeekFrom::Start(total)).await?;
         Ok(())
     }
 
@@ -280,11 +285,29 @@ impl RaftLogStorage<QuneTypeConfig> for FileLogStore {
         for entry in &inner.entries {
             buf.extend_from_slice(&framed(entry)?);
         }
-        inner.file.set_len(0).await?;
+        // NOTE: the handle was opened with append(true). On Windows a
+        // set_len(0)+seek+rewrite through an append-mode handle fails
+        // with ERROR_ACCESS_DENIED (os error 5) — every subsequent log
+        // write also fails, RaftCore exits, and the node never
+        // recovers (observed in Phase 2 snapshot testing at the
+        // first purge). Reopen with write(true) (no append) so the
+        // file position is honored, truncate, rewrite, sync, and
+        // restore append semantics by seeking to EOF for future
+        // appends (append() writes via write_all at current pos;
+        // with append(true) semantics emulated by explicit EOF seek
+        // after every purge/truncate, positions stay correct).
+        let path = inner.dir.join(RAFT_LOG_FILE);
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .await?;
+        file.set_len(0).await?;
+        file.write_all(&buf).await?;
+        file.sync_all().await?;
         use tokio::io::AsyncSeekExt;
-        inner.file.seek(std::io::SeekFrom::Start(0)).await?;
-        inner.file.write_all(&buf).await?;
-        inner.file.sync_all().await?;
+        file.seek(std::io::SeekFrom::Start(buf.len() as u64))
+            .await?;
+        inner.file = file;
         Ok(())
     }
 }
