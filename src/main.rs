@@ -1,4 +1,6 @@
 use chronos_mq::commit::{DurableVisibility, IngressMessage};
+use chronos_mq::consumer::VisibilityBoundary;
+use chronos_mq::consumer_coordinator::{ConsumerConfig, ConsumerCoordinator, SystemClock};
 use chronos_mq::dispatcher::{
     spawn_dispatcher_v2_supervised, DispatcherConfig, PipelineHealth, DEFAULT_INGRESS_CAPACITY,
 };
@@ -17,6 +19,12 @@ fn env_usize(name: &str) -> Option<usize> {
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
         .filter(|value| *value > 0)
+}
+
+fn env_u64(name: &str) -> Option<u64> {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
 }
 
 #[tokio::main]
@@ -72,6 +80,37 @@ async fn main() -> io::Result<()> {
     let health = Arc::new(PipelineHealth::new());
     let dispatcher =
         spawn_dispatcher_v2_supervised(ingress_rx, config, visibility.clone(), health.clone())?;
+    let consumer_config = ConsumerConfig {
+        ack_timeout_ms: env_u64("CHRONOS_CONSUMER_ACK_TIMEOUT_MS")
+            .unwrap_or(ConsumerConfig::default().ack_timeout_ms),
+        max_attempts: std::env::var("CHRONOS_CONSUMER_MAX_ATTEMPTS")
+            .ok()
+            .and_then(|value| value.parse::<u32>().ok())
+            .filter(|value| *value > 0)
+            .unwrap_or(ConsumerConfig::default().max_attempts),
+        initial_retry_delay_ms: env_u64("CHRONOS_CONSUMER_INITIAL_RETRY_DELAY_MS")
+            .unwrap_or(ConsumerConfig::default().initial_retry_delay_ms),
+        max_retry_delay_ms: env_u64("CHRONOS_CONSUMER_MAX_RETRY_DELAY_MS")
+            .unwrap_or(ConsumerConfig::default().max_retry_delay_ms),
+        max_in_flight: env_usize("CHRONOS_CONSUMER_MAX_IN_FLIGHT")
+            .unwrap_or(ConsumerConfig::default().max_in_flight),
+        journal_compact_bytes: ConsumerConfig::default().journal_compact_bytes,
+    };
+    let visibility_for_coordinator: Arc<dyn VisibilityBoundary> = visibility.clone();
+    let coordinator = Arc::new(
+        ConsumerCoordinator::open(
+            &storage_root,
+            segment_config,
+            visibility_for_coordinator,
+            consumer_config,
+            Arc::new(SystemClock),
+            Some(metrics.clone()),
+        )
+        .await
+        .map_err(|error| {
+            io::Error::other(format!("consumer coordinator failed to open: {error}"))
+        })?,
+    );
     let server_config = ServerConfig {
         limits: FrameLimits::default(),
         max_connections: env_usize("CHRONOS_MAX_CONNECTIONS").unwrap_or(128),
@@ -84,6 +123,7 @@ async fn main() -> io::Result<()> {
             segment_config,
             visibility,
             lane_count,
+            coordinator: Some(coordinator),
         }),
     };
     let (shutdown_tx, shutdown_rx) = watch::channel(false);

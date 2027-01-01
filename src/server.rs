@@ -1,10 +1,16 @@
 use crate::commit::{DurableVisibility, IngressAck, IngressMessage};
 use crate::consumer::{load_committed, persist_committed, GroupId, VisibilityBoundary};
+use crate::consumer_coordinator::{ConsumerCoordinator, CoordinatorError};
 use crate::frame::{read_frame, FrameError, FrameLimits, RawMessage};
 use crate::metrics::Metrics;
 use crate::netproto::{
-    encode_produce_ack, parse_commit, parse_fetch, parse_produce, read_v2_frame, ProduceAck,
-    ACK_ERROR, OP_COMMIT_OFFSET, OP_FETCH, OP_PRODUCE,
+    encode_delivery_response, encode_join_ack, encode_produce_ack, parse_commit,
+    parse_delivery_ack, parse_delivery_nack, parse_fetch, parse_join_group, parse_produce,
+    parse_reliable_fetch, read_v2_frame, ProduceAck, ACK_ERROR, DELIVERY_DEAD_LETTERED,
+    DELIVERY_DUPLICATE, DELIVERY_ERROR, DELIVERY_INVALID, DELIVERY_OK, DELIVERY_STALE_SESSION,
+    MAX_V2_BODY, OP_COMMIT_OFFSET, OP_DELIVERY_ACK, OP_DELIVERY_ACK_RESPONSE, OP_DELIVERY_NACK,
+    OP_DELIVERY_NACK_RESPONSE, OP_FETCH, OP_JOIN_GROUP, OP_PRODUCE, OP_RELIABLE_FETCH,
+    OP_RELIABLE_FETCH_RESPONSE,
 };
 use crate::storage::{LogOffset, LogReader, PartitionId, SegmentConfig};
 use std::io;
@@ -51,6 +57,7 @@ pub struct V2Broker {
     /// (error ack, never a success ack) instead of queueing work whose
     /// durability is uncertain. `None` = always admit (tests/legacy).
     pub health: Option<Arc<crate::dispatcher::PipelineHealth>>,
+    pub coordinator: Option<Arc<ConsumerCoordinator>>,
 }
 
 pub async fn handle_connection<R>(
@@ -170,11 +177,41 @@ async fn handle_tcp_connection(
 /// between v1 bare frames (forwarded fire-and-forget to the legacy ingress)
 /// and v2 opcode frames (produce-with-ack, fetch, commit-offset).
 async fn handle_v2_connection<R, W>(
+    reader: BufReader<R>,
+    writer: W,
+    legacy_tx: mpsc::Sender<RawMessage>,
+    config: ServerConfig,
+    shutdown: watch::Receiver<bool>,
+) -> Result<u64, FrameError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWriteExt + Unpin,
+{
+    let coordinator = config
+        .v2
+        .as_ref()
+        .and_then(|broker| broker.coordinator.clone());
+    let mut sessions: Vec<(GroupId, PartitionId, u64)> = Vec::new();
+    let result =
+        handle_v2_connection_inner(reader, writer, legacy_tx, config, shutdown, &mut sessions)
+            .await;
+    if let Some(coordinator) = coordinator {
+        for (group, partition, generation) in sessions {
+            let _ = coordinator
+                .release_session(&group, partition, generation)
+                .await;
+        }
+    }
+    result
+}
+
+async fn handle_v2_connection_inner<R, W>(
     mut reader: BufReader<R>,
     mut writer: W,
     legacy_tx: mpsc::Sender<RawMessage>,
     config: ServerConfig,
     mut shutdown: watch::Receiver<bool>,
+    sessions: &mut Vec<(GroupId, PartitionId, u64)>,
 ) -> Result<u64, FrameError>
 where
     R: AsyncRead + Unpin,
@@ -290,6 +327,34 @@ where
                         }
                     }
                 }
+                OP_JOIN_GROUP => {
+                    handled += 1;
+                    let bytes = handle_join_group(&broker, &frame.body, sessions).await;
+                    if writer.write_all(&bytes).await.is_err() {
+                        return Ok(handled);
+                    }
+                }
+                OP_RELIABLE_FETCH => {
+                    handled += 1;
+                    let bytes = handle_reliable_fetch(&broker, &frame.body).await;
+                    if writer.write_all(&bytes).await.is_err() {
+                        return Ok(handled);
+                    }
+                }
+                OP_DELIVERY_ACK => {
+                    handled += 1;
+                    let bytes = handle_delivery_ack(&broker, &frame.body, false).await;
+                    if writer.write_all(&bytes).await.is_err() {
+                        return Ok(handled);
+                    }
+                }
+                OP_DELIVERY_NACK => {
+                    handled += 1;
+                    let bytes = handle_delivery_ack(&broker, &frame.body, true).await;
+                    if writer.write_all(&bytes).await.is_err() {
+                        return Ok(handled);
+                    }
+                }
                 _ => {
                     if let Some(m) = &metrics {
                         m.inc(&m.frames_rejected);
@@ -334,7 +399,225 @@ enum PeekResult {
 }
 
 fn is_v2_opcode(byte: u8) -> bool {
-    matches!(byte, OP_PRODUCE | OP_FETCH | OP_COMMIT_OFFSET)
+    matches!(
+        byte,
+        OP_PRODUCE
+            | OP_FETCH
+            | OP_COMMIT_OFFSET
+            | OP_JOIN_GROUP
+            | OP_RELIABLE_FETCH
+            | OP_DELIVERY_ACK
+            | OP_DELIVERY_NACK
+    )
+}
+
+fn delivery_status(error: &CoordinatorError) -> u8 {
+    match error {
+        CoordinatorError::StaleSession => DELIVERY_STALE_SESSION,
+        CoordinatorError::InvalidDelivery => DELIVERY_INVALID,
+        CoordinatorError::DuplicateDelivery => DELIVERY_DUPLICATE,
+        _ => DELIVERY_ERROR,
+    }
+}
+
+async fn handle_join_group(
+    broker: &V2Broker,
+    body: &[u8],
+    sessions: &mut Vec<(GroupId, PartitionId, u64)>,
+) -> Vec<u8> {
+    let (partition_id, group_name) = match parse_join_group(body) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            tracing::warn!(error = %error, "invalid join-group frame");
+            return encode_join_ack(0, 0, 0, DELIVERY_ERROR);
+        }
+    };
+    let partition = PartitionId(partition_id);
+    let group = match GroupId::new(&group_name) {
+        Ok(group) => group,
+        Err(_) => return encode_join_ack(partition_id, 0, 0, DELIVERY_ERROR),
+    };
+    let Some(coordinator) = &broker.coordinator else {
+        return encode_join_ack(partition_id, 0, 0, DELIVERY_ERROR);
+    };
+    match coordinator.join(&group, partition).await {
+        Ok(outcome) => {
+            sessions.push((group, partition, outcome.generation));
+            encode_join_ack(
+                partition_id,
+                outcome.generation,
+                outcome.committed.0,
+                DELIVERY_OK,
+            )
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, "join-group failed");
+            encode_join_ack(partition_id, 0, 0, DELIVERY_ERROR)
+        }
+    }
+}
+
+async fn handle_reliable_fetch(broker: &V2Broker, body: &[u8]) -> Vec<u8> {
+    let encode_response = |partition_id: u32,
+                           generation: u64,
+                           status: u8,
+                           records: &[crate::consumer_coordinator::DeliveredRecord]|
+     -> Vec<u8> {
+        let mut out = Vec::new();
+        out.push(OP_RELIABLE_FETCH_RESPONSE);
+        out.extend_from_slice(&[0u8; 4]);
+        out.extend_from_slice(&partition_id.to_be_bytes());
+        out.extend_from_slice(&generation.to_be_bytes());
+        out.push(status);
+        out.extend_from_slice(&(records.len() as u32).to_be_bytes());
+        for record in records {
+            out.extend_from_slice(&record.delivery_id.to_be_bytes());
+            out.extend_from_slice(&record.offset.0.to_be_bytes());
+            out.extend_from_slice(&record.producer_sequence.to_be_bytes());
+            out.extend_from_slice(&record.attempt.to_be_bytes());
+            out.extend_from_slice(&(record.key.len() as u16).to_be_bytes());
+            out.extend_from_slice(&(record.value.len() as u32).to_be_bytes());
+            out.extend_from_slice(&record.key);
+            out.extend_from_slice(&record.value);
+        }
+        let body_len = (out.len() - 5) as u32;
+        out[1..5].copy_from_slice(&body_len.to_be_bytes());
+        out
+    };
+    let (partition_id, generation, max_records, group_name) = match parse_reliable_fetch(body) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            tracing::warn!(error = %error, "invalid reliable-fetch frame");
+            let partition_id = if body.len() >= 4 {
+                u32::from_be_bytes(body[0..4].try_into().unwrap())
+            } else {
+                0
+            };
+            return encode_response(partition_id, 0, DELIVERY_ERROR, &[]);
+        }
+    };
+    let partition = PartitionId(partition_id);
+    let group = match GroupId::new(&group_name) {
+        Ok(group) => group,
+        Err(_) => return encode_response(partition_id, generation, DELIVERY_ERROR, &[]),
+    };
+    let Some(coordinator) = &broker.coordinator else {
+        return encode_response(partition_id, generation, DELIVERY_ERROR, &[]);
+    };
+    match coordinator
+        .fetch_bounded(
+            &group,
+            partition,
+            generation,
+            max_records,
+            MAX_V2_BODY.saturating_sub(64),
+        )
+        .await
+    {
+        Ok(records) => encode_response(partition_id, generation, DELIVERY_OK, &records),
+        Err(error) => {
+            let status = delivery_status(&error);
+            tracing::warn!(error = %error, "reliable fetch failed");
+            encode_response(partition_id, generation, status, &[])
+        }
+    }
+}
+
+async fn handle_delivery_ack(broker: &V2Broker, body: &[u8], nack: bool) -> Vec<u8> {
+    let opcode = if nack {
+        OP_DELIVERY_NACK_RESPONSE
+    } else {
+        OP_DELIVERY_ACK_RESPONSE
+    };
+    let parsed = if nack {
+        match parse_delivery_nack(body) {
+            Ok((partition_id, generation, delivery_id, offset, group_name, reason)) => Some((
+                partition_id,
+                generation,
+                delivery_id,
+                offset,
+                group_name,
+                reason,
+            )),
+            Err(error) => {
+                tracing::warn!(error = %error, "invalid delivery-nack frame");
+                None
+            }
+        }
+    } else {
+        match parse_delivery_ack(body) {
+            Ok((partition_id, generation, delivery_id, offset, group_name)) => Some((
+                partition_id,
+                generation,
+                delivery_id,
+                offset,
+                group_name,
+                String::new(),
+            )),
+            Err(error) => {
+                tracing::warn!(error = %error, "invalid delivery-ack frame");
+                None
+            }
+        }
+    };
+    let Some((partition_id, generation, delivery_id, offset, group_name, reason)) = parsed else {
+        let partition_id = if body.len() >= 4 {
+            u32::from_be_bytes(body[0..4].try_into().unwrap())
+        } else {
+            0
+        };
+        return encode_delivery_response(opcode, partition_id, 0, DELIVERY_ERROR);
+    };
+    let partition = PartitionId(partition_id);
+    let group = match GroupId::new(&group_name) {
+        Ok(group) => group,
+        Err(_) => return encode_delivery_response(opcode, partition_id, 0, DELIVERY_ERROR),
+    };
+    let Some(coordinator) = &broker.coordinator else {
+        return encode_delivery_response(opcode, partition_id, 0, DELIVERY_ERROR);
+    };
+    let result = if nack {
+        coordinator
+            .nack(
+                &group,
+                partition,
+                generation,
+                delivery_id,
+                LogOffset(offset),
+                &reason,
+            )
+            .await
+            .map(|outcome| (outcome.committed, outcome.dead_lettered))
+    } else {
+        coordinator
+            .ack(
+                &group,
+                partition,
+                generation,
+                delivery_id,
+                LogOffset(offset),
+            )
+            .await
+            .map(|outcome| (outcome.committed, outcome.dead_lettered))
+    };
+    match result {
+        Ok((committed, dead_lettered)) => {
+            let status = if dead_lettered {
+                DELIVERY_DEAD_LETTERED
+            } else {
+                DELIVERY_OK
+            };
+            encode_delivery_response(opcode, partition_id, committed.0, status)
+        }
+        Err(error) => {
+            let status = delivery_status(&error);
+            let committed = coordinator
+                .committed_offset(&group, partition)
+                .await
+                .unwrap_or(LogOffset::ZERO);
+            encode_delivery_response(opcode, partition_id, committed.0, status)
+        }
+    }
 }
 
 /// One produce already admitted to the ingress channel. Resolved by the
@@ -445,9 +728,15 @@ async fn handle_v2_fetch(broker: &V2Broker, body: &[u8]) -> Result<Vec<u8>, Stri
                 .as_deref()
                 .ok_or("group required for committed fetch")?;
             let group_id = GroupId::new(group_name).map_err(|e| e.to_string())?;
-            load_committed(&broker.storage_root, &group_id, partition)
-                .await
-                .map_err(|e| e.to_string())?
+            match &broker.coordinator {
+                Some(coordinator) => coordinator
+                    .committed_offset(&group_id, partition)
+                    .await
+                    .map_err(|e| e.to_string())?,
+                None => load_committed(&broker.storage_root, &group_id, partition)
+                    .await
+                    .map_err(|e| e.to_string())?,
+            }
         }
         offset => LogOffset(offset),
     };
@@ -505,9 +794,6 @@ async fn handle_v2_commit(broker: &V2Broker, body: &[u8]) -> Result<Vec<u8>, Str
     let group_id = GroupId::new(&group_name).map_err(|e| e.to_string())?;
     let committed = LogOffset(offset);
     let visible_end = broker.visibility.visible_end(partition);
-    let current = load_committed(&broker.storage_root, &group_id, partition)
-        .await
-        .map_err(|e| e.to_string())?;
     let encode_ack = |status: u8, off: LogOffset| -> Vec<u8> {
         let mut out = Vec::with_capacity(5 + 4 + 8 + 1);
         out.push(crate::netproto::OP_COMMIT_ACK);
@@ -517,6 +803,30 @@ async fn handle_v2_commit(broker: &V2Broker, body: &[u8]) -> Result<Vec<u8>, Str
         out.push(status);
         out
     };
+    if let Some(coordinator) = &broker.coordinator {
+        return match coordinator
+            .commit_through(&group_id, partition, committed, visible_end)
+            .await
+        {
+            Ok(off) => Ok(encode_ack(0, off)),
+            Err(
+                error @ (CoordinatorError::OffsetRegression { .. }
+                | CoordinatorError::BeyondVisible { .. }
+                | CoordinatorError::ReliableManagedGroup),
+            ) => {
+                let _ = error;
+                let current = coordinator
+                    .committed_offset(&group_id, partition)
+                    .await
+                    .unwrap_or(LogOffset::ZERO);
+                Ok(encode_ack(1, current))
+            }
+            Err(error) => Err(error.to_string()),
+        };
+    }
+    let current = load_committed(&broker.storage_root, &group_id, partition)
+        .await
+        .map_err(|e| e.to_string())?;
     if committed < current || committed > visible_end {
         return Ok(encode_ack(1, current));
     }

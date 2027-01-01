@@ -148,7 +148,13 @@ pub async fn persist_committed(
     let dir = offsets_dir(root, group);
     tokio::fs::create_dir_all(&dir).await?;
     let final_path = offset_path(root, group, partition);
-    let tmp_path = dir.join(format!("{}.offset.tmp", partition.dir_name()));
+    static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp_path = dir.join(format!(
+        "{}.offset.tmp-{}-{}",
+        partition.dir_name(),
+        std::process::id(),
+        TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    ));
     {
         let mut file = tokio::fs::OpenOptions::new()
             .write(true)

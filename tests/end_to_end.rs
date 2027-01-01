@@ -4,11 +4,15 @@
 //! per-key ordering, and a tiny-window backpressure run.
 use chronos_mq::commit::{CommitConfig, DurableVisibility, IngressMessage};
 use chronos_mq::consumer::VisibilityBoundary;
+use chronos_mq::consumer_coordinator::{ConsumerConfig, ConsumerCoordinator, SystemClock};
 use chronos_mq::dispatcher::{lane_for_key, spawn_dispatcher_v2, DispatcherConfig};
 use chronos_mq::frame::RawMessage;
 use chronos_mq::netproto::{
-    encode_commit_offset, encode_fetch, encode_produce, read_v2_frame, ACK_COMMITTED,
-    ACK_DUPLICATE, ACK_ERROR, ACK_OUT_OF_ORDER, OP_COMMIT_ACK, OP_FETCH_RESPONSE, OP_PRODUCE_ACK,
+    encode_commit_offset, encode_delivery_ack, encode_delivery_nack, encode_fetch,
+    encode_join_group, encode_produce, encode_reliable_fetch, read_v2_frame, ACK_COMMITTED,
+    ACK_DUPLICATE, ACK_ERROR, ACK_OUT_OF_ORDER, DELIVERY_INVALID, DELIVERY_OK,
+    DELIVERY_STALE_SESSION, OP_COMMIT_ACK, OP_DELIVERY_ACK_RESPONSE, OP_DELIVERY_NACK_RESPONSE,
+    OP_FETCH_RESPONSE, OP_JOIN_ACK, OP_PRODUCE_ACK, OP_RELIABLE_FETCH, OP_RELIABLE_FETCH_RESPONSE,
 };
 use chronos_mq::server::{run_server_with_config, ServerConfig, V2Broker};
 use chronos_mq::storage::{LogOffset, PartitionId, SegmentConfig};
@@ -84,6 +88,22 @@ impl Broker {
         let segment_config = config.segment_config;
         let dispatcher_handle =
             spawn_dispatcher_v2(ingress_rx, config, visibility.clone()).unwrap();
+        let coordinator_visibility: Arc<dyn VisibilityBoundary> = visibility.clone();
+        let coordinator = Arc::new(
+            ConsumerCoordinator::open(
+                &root,
+                segment_config,
+                coordinator_visibility,
+                ConsumerConfig {
+                    ack_timeout_ms: 60_000,
+                    ..ConsumerConfig::default()
+                },
+                Arc::new(SystemClock),
+                None,
+            )
+            .await
+            .unwrap(),
+        );
         let server_config = ServerConfig {
             v2: Some(V2Broker {
                 ingress_tx,
@@ -92,6 +112,7 @@ impl Broker {
                 visibility: visibility.clone(),
                 lane_count,
                 health: None,
+                coordinator: Some(coordinator),
             }),
             ..ServerConfig::default()
         };
@@ -200,6 +221,115 @@ impl Client {
             records.push((sequence, offset, key, value));
         }
         (next_offset, records)
+    }
+
+    async fn join(&mut self, partition: u32, group: &str) -> (u64, u64, u8) {
+        self.write(&encode_join_group(partition, group)).await;
+        let frame = tokio::time::timeout(Duration::from_secs(10), read_v2_frame(&mut self.stream))
+            .await
+            .expect("join ack timed out")
+            .unwrap()
+            .expect("connection closed before join ack");
+        assert_eq!(frame.opcode, OP_JOIN_ACK, "expected JoinAck");
+        (
+            be_u64(&frame.body[4..12]),
+            be_u64(&frame.body[12..20]),
+            frame.body[20],
+        )
+    }
+
+    async fn reliable_fetch(
+        &mut self,
+        partition: u32,
+        generation: u64,
+        max_records: u32,
+        group: &str,
+    ) -> (u8, Vec<(u64, u64, u64, u32, Vec<u8>, Vec<u8>)>) {
+        self.write(&encode_reliable_fetch(
+            partition,
+            generation,
+            max_records,
+            group,
+        ))
+        .await;
+        let frame = tokio::time::timeout(Duration::from_secs(10), read_v2_frame(&mut self.stream))
+            .await
+            .expect("reliable fetch timed out")
+            .unwrap()
+            .expect("connection closed before reliable fetch");
+        assert_eq!(
+            frame.opcode, OP_RELIABLE_FETCH_RESPONSE,
+            "expected ReliableFetchResponse"
+        );
+        let status = frame.body[12];
+        let count = be_u32(&frame.body[13..17]) as usize;
+        let mut pos = 17;
+        let mut records = Vec::new();
+        for _ in 0..count {
+            let delivery_id = be_u64(&frame.body[pos..pos + 8]);
+            pos += 8;
+            let offset = be_u64(&frame.body[pos..pos + 8]);
+            pos += 8;
+            let sequence = be_u64(&frame.body[pos..pos + 8]);
+            pos += 8;
+            let attempt = be_u32(&frame.body[pos..pos + 4]);
+            pos += 4;
+            let key_len = be_u16(&frame.body[pos..pos + 2]) as usize;
+            pos += 2;
+            let value_len = be_u32(&frame.body[pos..pos + 4]) as usize;
+            pos += 4;
+            let key = frame.body[pos..pos + key_len].to_vec();
+            pos += key_len;
+            let value = frame.body[pos..pos + value_len].to_vec();
+            pos += value_len;
+            records.push((delivery_id, offset, sequence, attempt, key, value));
+        }
+        (status, records)
+    }
+
+    async fn delivery_ack(
+        &mut self,
+        nack: bool,
+        partition: u32,
+        generation: u64,
+        delivery_id: u64,
+        offset: u64,
+        group: &str,
+    ) -> (u64, u8) {
+        if nack {
+            self.write(&encode_delivery_nack(
+                partition,
+                generation,
+                delivery_id,
+                offset,
+                group,
+                "processing failed",
+            ))
+            .await;
+        } else {
+            self.write(&encode_delivery_ack(
+                partition,
+                generation,
+                delivery_id,
+                offset,
+                group,
+            ))
+            .await;
+        }
+        let frame = tokio::time::timeout(Duration::from_secs(10), read_v2_frame(&mut self.stream))
+            .await
+            .expect("delivery response timed out")
+            .unwrap()
+            .expect("connection closed before delivery response");
+        assert_eq!(
+            frame.opcode,
+            if nack {
+                OP_DELIVERY_NACK_RESPONSE
+            } else {
+                OP_DELIVERY_ACK_RESPONSE
+            }
+        );
+        (be_u64(&frame.body[4..12]), frame.body[12])
     }
 
     async fn commit(&mut self, partition: u32, offset: u64, group: &str) -> (u64, u8) {
@@ -452,5 +582,136 @@ async fn e2e_ack_means_recoverable() {
     assert_ne!(status, ACK_ERROR);
     drop(client2);
     broker2.stop().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn e2e_reliable_delivery_fencing_and_malformed_frames() {
+    let root = temp_root("reliable-delivery");
+    let config = DispatcherConfig {
+        storage_root: root.clone(),
+        lane_count: 1,
+        lane_capacity: 8,
+        segment_config: SEG,
+        reorder_capacity: 16,
+        completion_capacity: 8,
+        commit: CommitConfig {
+            max_batch: 4,
+            max_wait: Duration::from_millis(1),
+            adaptive: false,
+        },
+        ..DispatcherConfig::default()
+    };
+    let broker = Broker::start(root.clone(), config).await;
+    let mut client = Client::connect(broker.addr).await;
+    for i in 0..3u64 {
+        let (global, status) = client
+            .produce(9, i, b"reliable-key", format!("value-{i}").as_bytes())
+            .await;
+        assert_eq!(status, ACK_COMMITTED);
+        assert_eq!(global, i);
+    }
+
+    let (generation, committed, status) = client.join(0, "reliable-group").await;
+    assert_eq!(status, DELIVERY_OK);
+    assert_eq!(committed, 0);
+    assert!(generation >= 1);
+
+    let (status, records) = client
+        .reliable_fetch(0, generation, 10, "reliable-group")
+        .await;
+    assert_eq!(status, DELIVERY_OK);
+    assert_eq!(records.len(), 3);
+    assert!(records.iter().all(|record| record.3 == 1));
+
+    let mut stale_client = Client::connect(broker.addr).await;
+    let (new_generation, _, status) = stale_client.join(0, "reliable-group").await;
+    assert_eq!(status, DELIVERY_OK);
+    assert!(new_generation > generation);
+
+    let (_committed, status) = client
+        .delivery_ack(
+            false,
+            0,
+            generation,
+            records[0].0,
+            records[0].1,
+            "reliable-group",
+        )
+        .await;
+    assert_eq!(status, DELIVERY_STALE_SESSION);
+
+    let (status, redelivered) = stale_client
+        .reliable_fetch(0, new_generation, 10, "reliable-group")
+        .await;
+    assert_eq!(status, DELIVERY_OK);
+    assert_eq!(redelivered.len(), 3);
+    assert!(redelivered.iter().all(|record| record.3 == 2));
+
+    let (_committed, status) = stale_client
+        .delivery_ack(
+            false,
+            0,
+            new_generation,
+            redelivered[2].0,
+            redelivered[2].1,
+            "reliable-group",
+        )
+        .await;
+    assert_eq!(status, DELIVERY_OK);
+
+    let mut malformed = Vec::new();
+    malformed.push(OP_RELIABLE_FETCH);
+    malformed.extend_from_slice(&3u32.to_be_bytes());
+    malformed.extend_from_slice(&[0u8, 0, 0]);
+    stale_client.write(&malformed).await;
+    let frame = tokio::time::timeout(
+        Duration::from_secs(10),
+        read_v2_frame(&mut stale_client.stream),
+    )
+    .await
+    .expect("malformed frame response timed out")
+    .unwrap()
+    .expect("connection closed on malformed frame");
+    assert_eq!(frame.opcode, OP_RELIABLE_FETCH_RESPONSE);
+    assert_eq!(frame.body[12], 1);
+
+    let (_committed, status) = stale_client
+        .delivery_ack(
+            false,
+            0,
+            new_generation,
+            redelivered[0].0,
+            redelivered[0].1,
+            "reliable-group",
+        )
+        .await;
+    assert_eq!(status, DELIVERY_OK);
+    let (committed, status) = stale_client
+        .delivery_ack(
+            false,
+            0,
+            new_generation,
+            redelivered[1].0,
+            redelivered[1].1,
+            "reliable-group",
+        )
+        .await;
+    assert_eq!(status, DELIVERY_OK);
+    assert_eq!(committed, 3);
+
+    let (_next, legacy_records) = stale_client
+        .fetch(0, u64::MAX, Some("reliable-group"), 10)
+        .await;
+    assert!(legacy_records.is_empty());
+
+    let (_committed, status) = stale_client
+        .delivery_ack(true, 0, new_generation, u64::MAX, 99, "reliable-group")
+        .await;
+    assert_eq!(status, DELIVERY_INVALID);
+
+    drop(client);
+    drop(stale_client);
+    broker.stop().await;
     let _ = std::fs::remove_dir_all(&root);
 }

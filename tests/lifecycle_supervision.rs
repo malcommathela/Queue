@@ -125,6 +125,7 @@ async fn unhealthy_pipeline_refuses_produce_with_error_ack() {
             visibility: Arc::new(DurableVisibility::new()),
             lane_count: 1,
             health: Some(health),
+            coordinator: None,
         }),
         ..ServerConfig::default()
     };
@@ -410,6 +411,7 @@ async fn ctrlc_style_shutdown_joins_active_idle_handlers() {
             visibility: Arc::new(DurableVisibility::new()),
             lane_count: 1,
             health: None,
+            coordinator: None,
         }),
         ..ServerConfig::default()
     };
