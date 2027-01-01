@@ -1,17 +1,17 @@
 use chronos_mq::commit::{DurableVisibility, IngressMessage};
+use chronos_mq::consumer::list_legacy_committed;
 use chronos_mq::consumer::VisibilityBoundary;
-use chronos_mq::consumer_coordinator::{
-    Clock, ConsumerConfig, ConsumerCoordinator, SystemClock,
-};
+use chronos_mq::consumer_coordinator::{Clock, ConsumerConfig, ConsumerCoordinator, SystemClock};
 use chronos_mq::dispatcher::{
     spawn_dispatcher_v2_supervised, DispatcherConfig, PipelineHealth, DEFAULT_INGRESS_CAPACITY,
 };
 use chronos_mq::frame::{FrameLimits, RawMessage};
-use chronos_mq::consumer::list_legacy_committed;
 use chronos_mq::metrics::Metrics;
-use chronos_mq::retention::{enforce_retention, ConsumerPinInput, RetentionFaults, RetentionPolicy};
-use chronos_mq::storage::PartitionId;
+use chronos_mq::retention::{
+    enforce_retention, ConsumerPinInput, RetentionFaults, RetentionPolicy,
+};
 use chronos_mq::server::{run_server_with_config, ServerConfig, V2Broker};
+use chronos_mq::storage::PartitionId;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -146,9 +146,8 @@ async fn main() -> io::Result<()> {
     };
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let retention_handle = if retention_policy.enabled() {
-        let interval = Duration::from_secs(
-            env_u64("CHRONOS_RETENTION_INTERVAL_SECS").unwrap_or(300),
-        );
+        let interval =
+            Duration::from_secs(env_u64("CHRONOS_RETENTION_INTERVAL_SECS").unwrap_or(300));
         let mut retention_shutdown = shutdown_rx.clone();
         Some(tokio::spawn(async move {
             let clock = SystemClock;
@@ -214,11 +213,24 @@ async fn main() -> io::Result<()> {
                     {
                         Ok(report) => {
                             retention_metrics.inc(&retention_metrics.retention_runs);
-                            retention_metrics.inc_n(&retention_metrics.segments_deleted, report.segments_deleted);
-                            retention_metrics.inc_n(&retention_metrics.bytes_reclaimed, report.bytes_reclaimed);
-                            retention_metrics.inc_n(&retention_metrics.segments_blocked_by_consumer, report.blocked_by_consumer);
-                            retention_metrics.inc_n(&retention_metrics.segments_blocked_by_durability, report.blocked_by_durability);
-                            retention_metrics.inc_n(&retention_metrics.segments_blocked_by_policy, report.blocked_by_policy);
+                            retention_metrics.inc_n(
+                                &retention_metrics.segments_deleted,
+                                report.segments_deleted,
+                            );
+                            retention_metrics
+                                .inc_n(&retention_metrics.bytes_reclaimed, report.bytes_reclaimed);
+                            retention_metrics.inc_n(
+                                &retention_metrics.segments_blocked_by_consumer,
+                                report.blocked_by_consumer,
+                            );
+                            retention_metrics.inc_n(
+                                &retention_metrics.segments_blocked_by_durability,
+                                report.blocked_by_durability,
+                            );
+                            retention_metrics.inc_n(
+                                &retention_metrics.segments_blocked_by_policy,
+                                report.blocked_by_policy,
+                            );
                             total_bytes += report.total_bytes;
                             retained += report.retained_bytes;
                             retained_segments += report.retained_segments;
@@ -231,11 +243,22 @@ async fn main() -> io::Result<()> {
                         }
                     }
                 }
-                retention_metrics.storage_bytes.store(total_bytes, std::sync::atomic::Ordering::Relaxed);
-                retention_metrics.retained_bytes.store(retained, std::sync::atomic::Ordering::Relaxed);
-                retention_metrics.retained_segments.store(retained_segments, std::sync::atomic::Ordering::Relaxed);
-                retention_metrics.oldest_retained_offset.store(if oldest == u64::MAX { 0 } else { oldest }, std::sync::atomic::Ordering::Relaxed);
-                retention_metrics.newest_durable_offset.store(newest, std::sync::atomic::Ordering::Relaxed);
+                retention_metrics
+                    .storage_bytes
+                    .store(total_bytes, std::sync::atomic::Ordering::Relaxed);
+                retention_metrics
+                    .retained_bytes
+                    .store(retained, std::sync::atomic::Ordering::Relaxed);
+                retention_metrics
+                    .retained_segments
+                    .store(retained_segments, std::sync::atomic::Ordering::Relaxed);
+                retention_metrics.oldest_retained_offset.store(
+                    if oldest == u64::MAX { 0 } else { oldest },
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                retention_metrics
+                    .newest_durable_offset
+                    .store(newest, std::sync::atomic::Ordering::Relaxed);
             }
         }))
     } else {

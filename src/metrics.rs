@@ -538,15 +538,11 @@ impl Metrics {
             retention_failures: self.retention_failures.load(Ordering::Relaxed),
             segments_deleted: self.segments_deleted.load(Ordering::Relaxed),
             bytes_reclaimed: self.bytes_reclaimed.load(Ordering::Relaxed),
-            segments_blocked_by_consumer: self
-                .segments_blocked_by_consumer
-                .load(Ordering::Relaxed),
+            segments_blocked_by_consumer: self.segments_blocked_by_consumer.load(Ordering::Relaxed),
             segments_blocked_by_durability: self
                 .segments_blocked_by_durability
                 .load(Ordering::Relaxed),
-            segments_blocked_by_policy: self
-                .segments_blocked_by_policy
-                .load(Ordering::Relaxed),
+            segments_blocked_by_policy: self.segments_blocked_by_policy.load(Ordering::Relaxed),
             storage_bytes: self.storage_bytes.load(Ordering::Relaxed),
             retained_bytes: self.retained_bytes.load(Ordering::Relaxed),
             retained_segments: self.retained_segments.load(Ordering::Relaxed),

@@ -96,6 +96,7 @@ struct SegmentEntry {
     path: std::path::PathBuf,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn enforce_retention(
     root: &Path,
     partition: PartitionId,
@@ -177,7 +178,7 @@ pub async fn enforce_retention(
             .max_bytes_per_partition
             .map(|max| current_bytes > max)
             .unwrap_or(false);
-        let age_exceeded = policy.max_age.map_or(false, |max_age| {
+        let age_exceeded = policy.max_age.is_some_and(|max_age| {
             segment
                 .created_at
                 .checked_add(max_age)

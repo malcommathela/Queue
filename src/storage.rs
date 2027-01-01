@@ -251,13 +251,14 @@ pub async fn load_retention_manifest(dir: &Path) -> Result<RetentionManifest, St
     let path = dir.join(RETENTION_MANIFEST_FILE);
     let bytes = match tokio::fs::read(&path).await {
         Ok(bytes) => bytes,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return Ok(RetentionManifest::default())
-        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(RetentionManifest::default()),
         Err(e) => return Err(e.into()),
     };
     if bytes.len() != MANIFEST_BYTES {
-        return Err(manifest_corruption(&path, "retention manifest has invalid length"));
+        return Err(manifest_corruption(
+            &path,
+            "retention manifest has invalid length",
+        ));
     }
     if bytes[0] != MANIFEST_VERSION {
         return Err(StorageError::UnsupportedVersion {
@@ -268,7 +269,10 @@ pub async fn load_retention_manifest(dir: &Path) -> Result<RetentionManifest, St
     }
     let stored_crc = u32::from_be_bytes(bytes[26..30].try_into().unwrap());
     if crc32(&bytes[..26]) != stored_crc {
-        return Err(manifest_corruption(&path, "retention manifest crc32 mismatch"));
+        return Err(manifest_corruption(
+            &path,
+            "retention manifest crc32 mismatch",
+        ));
     }
     let retained_start = LogOffset(u64::from_be_bytes(bytes[1..9].try_into().unwrap()));
     let pending_delete = match bytes[9] {
@@ -277,7 +281,12 @@ pub async fn load_retention_manifest(dir: &Path) -> Result<RetentionManifest, St
             base: LogOffset(u64::from_be_bytes(bytes[10..18].try_into().unwrap())),
             target_start: LogOffset(u64::from_be_bytes(bytes[18..26].try_into().unwrap())),
         }),
-        _ => return Err(manifest_corruption(&path, "retention manifest pending flag invalid")),
+        _ => {
+            return Err(manifest_corruption(
+                &path,
+                "retention manifest pending flag invalid",
+            ))
+        }
     };
     if let Some(pending) = pending_delete {
         if pending.target_start <= pending.base || pending.base < retained_start {
@@ -348,9 +357,7 @@ pub async fn persist_retention_manifest(
     Ok(())
 }
 
-pub async fn reconcile_retention_manifest(
-    dir: &Path,
-) -> Result<RetentionManifest, StorageError> {
+pub async fn reconcile_retention_manifest(dir: &Path) -> Result<RetentionManifest, StorageError> {
     let mut manifest = load_retention_manifest(dir).await?;
     if let Some(pending) = manifest.pending_delete {
         let segment = segment_path(dir, pending.base);
