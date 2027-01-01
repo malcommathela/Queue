@@ -6,15 +6,15 @@
 //! on a supervised task), and the server admission gate after failure
 //! (no successful ack for new work once unhealthy).
 
-use chronos_mq::commit::{CommitConfig, DurableVisibility, IngressMessage};
-use chronos_mq::dispatcher::{spawn_dispatcher_v2_supervised, DispatcherConfig, PipelineHealth};
-use chronos_mq::frame::RawMessage;
-use chronos_mq::metrics::Metrics;
-use chronos_mq::netproto::encode_produce;
-use chronos_mq::server::{
+use qune::commit::{CommitConfig, DurableVisibility, IngressMessage};
+use qune::dispatcher::{spawn_dispatcher_v2_supervised, DispatcherConfig, PipelineHealth};
+use qune::frame::RawMessage;
+use qune::metrics::Metrics;
+use qune::netproto::encode_produce;
+use qune::server::{
     run_server_with_config, run_server_with_config_and_accept, ServerConfig, V2Broker,
 };
-use chronos_mq::storage::SegmentConfig;
+use qune::storage::SegmentConfig;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -27,10 +27,8 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn temp_root(name: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let root = std::env::temp_dir().join(format!(
-        "chronos-lifecycle-{name}-{}-{n}",
-        std::process::id()
-    ));
+    let root =
+        std::env::temp_dir().join(format!("qune-lifecycle-{name}-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     root
@@ -45,7 +43,7 @@ fn small_config(root: PathBuf) -> DispatcherConfig {
         reorder_capacity: 8,
         completion_capacity: 4,
         commit: CommitConfig::default(),
-        lane_batch: chronos_mq::batching::BatchPolicy::default(),
+        lane_batch: qune::batching::BatchPolicy::default(),
         metrics: None,
     }
 }

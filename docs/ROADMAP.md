@@ -1,4 +1,4 @@
-# chronos-mq implementation roadmap
+# Qune implementation roadmap
 
 ## Architecture baseline
 
@@ -30,13 +30,13 @@ The current implementation uses Tokio bounded MPSC queues and async lane workers
 
 ## Milestone 1 — TCP ingress (complete)
 
-Tracked by [Issue #1](https://github.com/malcommathela/Queue/issues/1).
+Tracked by [Issue #1](https://github.com/malcommathela/Qune/issues/1).
 
 Merged in PR #4. Protocol v1 is length-prefixed, big-endian, with bounded frame/key sizes, clean-EOF/truncation handling, a bounded ingress queue, and centralized sequence assignment. Lane workers are currently in-memory only; no durable producer acknowledgement exists.
 
 ## Milestone 2 — Segmented storage and consumer groups
 
-Tracked by [Issue #2](https://github.com/malcommathela/Queue/issues/2).
+Tracked by [Issue #2](https://github.com/malcommathela/Qune/issues/2).
 
 Deliverables:
 - Versioned on-disk record format with explicit endianness and CRC32.
@@ -51,7 +51,7 @@ Keep producer sequence IDs, physical log positions, and consumer committed offse
 
 ## Milestone 3 — Fixed-capacity reorder buffer
 
-Tracked by [Issue #3](https://github.com/malcommathela/Queue/issues/3).
+Tracked by [Issue #3](https://github.com/malcommathela/Qune/issues/3).
 
 Deliverables:
 - Preallocated bounded slot array with exact sequence/generation identity.
@@ -67,7 +67,7 @@ Do not assume modulo indexing alone prevents stale completion/slot-reuse races.
 
 ## Milestone 4 — Durable ordered commit and producer acknowledgements
 
-Tracked by [Issue #5](https://github.com/malcommathela/Queue/issues/5).
+Tracked by [Issue #5](https://github.com/malcommathela/Qune/issues/5).
 
 Default contract:
 - Producer acknowledgement means the record is part of the globally ordered durable commit.
@@ -88,7 +88,7 @@ Document filesystem and hardware assumptions behind the durability guarantee.
 
 ## Milestone 5 — Production hardening and performance baselines
 
-Tracked by [Issue #6](https://github.com/malcommathela/Queue/issues/6).
+Tracked by [Issue #6](https://github.com/malcommathela/Qune/issues/6).
 
 Deliverables:
 - Graceful shutdown/cancellation across ingress, dispatcher, lanes, storage, commit coordinator, and consumers.

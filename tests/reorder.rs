@@ -1,9 +1,9 @@
-use chronos_mq::reorder::{Completion, ReorderBuffer, ReorderError};
-use chronos_mq::storage::{LogOffset, PartitionId};
+use qune::reorder::{Completion, ReorderBuffer, ReorderError};
+use qune::storage::{LogOffset, PartitionId};
 use std::sync::{Arc, Mutex};
 
-fn ev(seq: u64, gen: u64, c: Completion) -> chronos_mq::reorder::CompletionEvent {
-    chronos_mq::reorder::CompletionEvent {
+fn ev(seq: u64, gen: u64, c: Completion) -> qune::reorder::CompletionEvent {
+    qune::reorder::CompletionEvent {
         sequence: seq,
         generation: gen,
         completion: c,

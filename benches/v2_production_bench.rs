@@ -12,16 +12,14 @@
 //! Env knobs: BENCH_RECORDS (default 2000), BENCH_WARMUP (default 200,
 //! separate warm-up run per case before the measured run).
 //! Run: cargo bench --bench v2_production_bench
-use chronos_mq::commit::{CommitConfig, DurableVisibility, IngressMessage};
-use chronos_mq::dispatcher::{spawn_dispatcher_v2_supervised, DispatcherConfig, PipelineHealth};
-use chronos_mq::frame::RawMessage;
-use chronos_mq::metrics::Metrics;
-use chronos_mq::netproto::{
-    encode_produce, read_v2_frame, ACK_COMMITTED, ACK_DUPLICATE, OP_PRODUCE_ACK,
-};
-use chronos_mq::server::{run_server_with_config, ServerConfig, V2Broker};
-use chronos_mq::storage::SegmentConfig;
 use criterion::{black_box, Criterion};
+use qune::commit::{CommitConfig, DurableVisibility, IngressMessage};
+use qune::dispatcher::{spawn_dispatcher_v2_supervised, DispatcherConfig, PipelineHealth};
+use qune::frame::RawMessage;
+use qune::metrics::Metrics;
+use qune::netproto::{encode_produce, read_v2_frame, ACK_COMMITTED, ACK_DUPLICATE, OP_PRODUCE_ACK};
+use qune::server::{run_server_with_config, ServerConfig, V2Broker};
+use qune::storage::SegmentConfig;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -59,7 +57,7 @@ fn bench_batch() -> (usize, Duration, bool) {
         .unwrap_or(false);
     (max_batch, Duration::from_millis(wait_ms), adaptive)
 }
-fn bench_lane() -> chronos_mq::batching::BatchPolicy {
+fn bench_lane() -> qune::batching::BatchPolicy {
     let max_batch = std::env::var("BENCH_LANE_BATCH")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -71,7 +69,7 @@ fn bench_lane() -> chronos_mq::batching::BatchPolicy {
     let adaptive = std::env::var("BENCH_ADAPTIVE")
         .map(|v| v == "1")
         .unwrap_or(false);
-    chronos_mq::batching::BatchPolicy::new(max_batch, Duration::from_millis(wait_ms), adaptive)
+    qune::batching::BatchPolicy::new(max_batch, Duration::from_millis(wait_ms), adaptive)
 }
 
 fn percentile(sorted: &mut [Duration], p: f64) -> Duration {
@@ -143,7 +141,7 @@ async fn start_broker(
     std::net::SocketAddr,
     watch::Sender<bool>,
     tokio::task::JoinHandle<
-        Result<Vec<chronos_mq::dispatcher::LaneOutcome>, chronos_mq::dispatcher::DispatchError>,
+        Result<Vec<qune::dispatcher::LaneOutcome>, qune::dispatcher::DispatchError>,
     >,
     tokio::task::JoinHandle<std::io::Result<()>>,
 ) {
@@ -418,7 +416,7 @@ fn main() {
                 let mut total = Duration::ZERO;
                 for _ in 0..iters {
                     let metrics = Arc::new(Metrics::new());
-                    let root_w = std::env::temp_dir().join(format!("chronos-v2bench-{}-warm", std::process::id()));
+                    let root_w = std::env::temp_dir().join(format!("qune-v2bench-{}-warm", std::process::id()));
                     let _ = std::fs::remove_dir_all(&root_w);
                     let _ = std::fs::create_dir_all(&root_w);
                     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -428,7 +426,7 @@ fn main() {
                     let warm_metrics = Arc::new(Metrics::new());
                     let _ = rt.block_on(run_case(case, w, &warm_metrics, root_w.clone()));
                     let _ = std::fs::remove_dir_all(&root_w);
-                    let root = std::env::temp_dir().join(format!("chronos-v2bench-{}", std::process::id()));
+                    let root = std::env::temp_dir().join(format!("qune-v2bench-{}", std::process::id()));
                     let _ = std::fs::remove_dir_all(&root);
                     let _ = std::fs::create_dir_all(&root);
                     let (elapsed, mut lats, mut dup_lats, stored, dup_ok) = rt.block_on(run_case(case, n, &metrics, root.clone()));

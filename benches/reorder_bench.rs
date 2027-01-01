@@ -1,13 +1,13 @@
-use chronos_mq::reorder::{Completion, ReorderBuffer};
-use chronos_mq::storage::{LogOffset, PartitionId};
 use criterion::{black_box, Criterion};
+use qune::reorder::{Completion, ReorderBuffer};
+use qune::storage::{LogOffset, PartitionId};
 use std::collections::BTreeMap;
 
 const WINDOW: usize = 1024;
 const BATCHES: u64 = 200;
 
-fn ev(seq: u64, gen: u64, c: Completion) -> chronos_mq::reorder::CompletionEvent {
-    chronos_mq::reorder::CompletionEvent {
+fn ev(seq: u64, gen: u64, c: Completion) -> qune::reorder::CompletionEvent {
+    qune::reorder::CompletionEvent {
         sequence: seq,
         generation: gen,
         completion: c,

@@ -1,5 +1,5 @@
-use chronos_mq::consumer::{GroupId, GroupReader, InMemoryVisibility, VisibilityBoundary};
-use chronos_mq::storage::{LogOffset, PartitionId, SegmentConfig, SegmentedLog, StorageError};
+use qune::consumer::{GroupId, GroupReader, InMemoryVisibility, VisibilityBoundary};
+use qune::storage::{LogOffset, PartitionId, SegmentConfig, SegmentedLog, StorageError};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -8,10 +8,8 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn temp_root(name: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let root = std::env::temp_dir().join(format!(
-        "chronos-consumer-{name}-{}-{n}",
-        std::process::id()
-    ));
+    let root =
+        std::env::temp_dir().join(format!("qune-consumer-{name}-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     root

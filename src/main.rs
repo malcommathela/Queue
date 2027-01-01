@@ -1,17 +1,15 @@
-use chronos_mq::commit::{DurableVisibility, IngressMessage};
-use chronos_mq::consumer::list_legacy_committed;
-use chronos_mq::consumer::VisibilityBoundary;
-use chronos_mq::consumer_coordinator::{Clock, ConsumerConfig, ConsumerCoordinator, SystemClock};
-use chronos_mq::dispatcher::{
+use qune::commit::{DurableVisibility, IngressMessage};
+use qune::consumer::list_legacy_committed;
+use qune::consumer::VisibilityBoundary;
+use qune::consumer_coordinator::{Clock, ConsumerConfig, ConsumerCoordinator, SystemClock};
+use qune::dispatcher::{
     spawn_dispatcher_v2_supervised, DispatcherConfig, PipelineHealth, DEFAULT_INGRESS_CAPACITY,
 };
-use chronos_mq::frame::{FrameLimits, RawMessage};
-use chronos_mq::metrics::Metrics;
-use chronos_mq::retention::{
-    enforce_retention, ConsumerPinInput, RetentionFaults, RetentionPolicy,
-};
-use chronos_mq::server::{run_server_with_config, ServerConfig, V2Broker};
-use chronos_mq::storage::PartitionId;
+use qune::frame::{FrameLimits, RawMessage};
+use qune::metrics::Metrics;
+use qune::retention::{enforce_retention, ConsumerPinInput, RetentionFaults, RetentionPolicy};
+use qune::server::{run_server_with_config, ServerConfig, V2Broker};
+use qune::storage::PartitionId;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -19,17 +17,25 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 
+fn env_value(name: &str) -> Option<String> {
+    if let Ok(value) = std::env::var(name) {
+        return Some(value);
+    }
+    let legacy = name.replacen("QUNE_", "CHRONOS_", 1);
+    if legacy != name {
+        return std::env::var(legacy).ok();
+    }
+    None
+}
+
 fn env_usize(name: &str) -> Option<usize> {
-    std::env::var(name)
-        .ok()
+    env_value(name)
         .and_then(|value| value.parse::<usize>().ok())
         .filter(|value| *value > 0)
 }
 
 fn env_u64(name: &str) -> Option<u64> {
-    std::env::var(name)
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
+    env_value(name).and_then(|value| value.parse::<u64>().ok())
 }
 
 #[tokio::main]
@@ -46,7 +52,7 @@ async fn main() -> io::Result<()> {
     let listener = TcpListener::bind(&addr).await?;
     let metrics = Arc::new(Metrics::new());
     println!(
-        "chronos-mq listening on {}, storage in {}",
+        "qune listening on {}, storage in {}",
         listener.local_addr()?,
         storage_root.display()
     );
@@ -86,18 +92,17 @@ async fn main() -> io::Result<()> {
     let dispatcher =
         spawn_dispatcher_v2_supervised(ingress_rx, config, visibility.clone(), health.clone())?;
     let consumer_config = ConsumerConfig {
-        ack_timeout_ms: env_u64("CHRONOS_CONSUMER_ACK_TIMEOUT_MS")
+        ack_timeout_ms: env_u64("QUNE_CONSUMER_ACK_TIMEOUT_MS")
             .unwrap_or(ConsumerConfig::default().ack_timeout_ms),
-        max_attempts: std::env::var("CHRONOS_CONSUMER_MAX_ATTEMPTS")
-            .ok()
+        max_attempts: env_value("QUNE_CONSUMER_MAX_ATTEMPTS")
             .and_then(|value| value.parse::<u32>().ok())
             .filter(|value| *value > 0)
             .unwrap_or(ConsumerConfig::default().max_attempts),
-        initial_retry_delay_ms: env_u64("CHRONOS_CONSUMER_INITIAL_RETRY_DELAY_MS")
+        initial_retry_delay_ms: env_u64("QUNE_CONSUMER_INITIAL_RETRY_DELAY_MS")
             .unwrap_or(ConsumerConfig::default().initial_retry_delay_ms),
-        max_retry_delay_ms: env_u64("CHRONOS_CONSUMER_MAX_RETRY_DELAY_MS")
+        max_retry_delay_ms: env_u64("QUNE_CONSUMER_MAX_RETRY_DELAY_MS")
             .unwrap_or(ConsumerConfig::default().max_retry_delay_ms),
-        max_in_flight: env_usize("CHRONOS_CONSUMER_MAX_IN_FLIGHT")
+        max_in_flight: env_usize("QUNE_CONSUMER_MAX_IN_FLIGHT")
             .unwrap_or(ConsumerConfig::default().max_in_flight),
         journal_compact_bytes: ConsumerConfig::default().journal_compact_bytes,
     };
@@ -117,10 +122,10 @@ async fn main() -> io::Result<()> {
         })?,
     );
     let retention_policy = RetentionPolicy {
-        max_bytes_per_partition: env_u64("CHRONOS_RETENTION_MAX_BYTES_PER_PARTITION"),
-        max_age: env_u64("CHRONOS_RETENTION_MAX_AGE_SECS").map(Duration::from_secs),
-        max_sealed_segments: env_usize("CHRONOS_RETENTION_MAX_SEALED_SEGMENTS"),
-        group_expiry: env_u64("CHRONOS_RETENTION_GROUP_EXPIRY_SECS").map(Duration::from_secs),
+        max_bytes_per_partition: env_u64("QUNE_RETENTION_MAX_BYTES_PER_PARTITION"),
+        max_age: env_u64("QUNE_RETENTION_MAX_AGE_SECS").map(Duration::from_secs),
+        max_sealed_segments: env_usize("QUNE_RETENTION_MAX_SEALED_SEGMENTS"),
+        group_expiry: env_u64("QUNE_RETENTION_GROUP_EXPIRY_SECS").map(Duration::from_secs),
     };
     retention_policy
         .validate()
@@ -131,8 +136,8 @@ async fn main() -> io::Result<()> {
     let retention_metrics = metrics.clone();
     let server_config = ServerConfig {
         limits: FrameLimits::default(),
-        max_connections: env_usize("CHRONOS_MAX_CONNECTIONS").unwrap_or(128),
-        idle_timeout: env_usize("CHRONOS_IDLE_TIMEOUT_SECS").map(|s| Duration::from_secs(s as u64)),
+        max_connections: env_usize("QUNE_MAX_CONNECTIONS").unwrap_or(128),
+        idle_timeout: env_usize("QUNE_IDLE_TIMEOUT_SECS").map(|s| Duration::from_secs(s as u64)),
         metrics: Some(metrics.clone()),
         v2: Some(V2Broker {
             ingress_tx: ingress_tx.clone(),
@@ -146,8 +151,7 @@ async fn main() -> io::Result<()> {
     };
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let retention_handle = if retention_policy.enabled() {
-        let interval =
-            Duration::from_secs(env_u64("CHRONOS_RETENTION_INTERVAL_SECS").unwrap_or(300));
+        let interval = Duration::from_secs(env_u64("QUNE_RETENTION_INTERVAL_SECS").unwrap_or(300));
         let mut retention_shutdown = shutdown_rx.clone();
         Some(tokio::spawn(async move {
             let clock = SystemClock;

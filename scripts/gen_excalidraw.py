@@ -55,7 +55,7 @@ def text(x, y, t, size=20, color="#1e1e1e", w=600):
         "baseline": size, "containerId": None, "originalText": t, "lineHeight": 1.25,
     })
 
-text(40, 20, "chronos-mq architecture (Rust message broker)", 28)
+text(40, 20, "Qune architecture (Rust message broker)", 28)
 text(40, 60, "Acks fire only after durable sync. Delivery is at-least-once.", 16, "#495057")
 
 # clients row

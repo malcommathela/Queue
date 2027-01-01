@@ -1,7 +1,7 @@
 # Phase 4 hardening (Issue #6)
 
 Operational limits, observability, deterministic fuzz/stress coverage, and
-reproducible benchmarks for chronos-mq. Semantics are unchanged from
+reproducible benchmarks for qune. Semantics are unchanged from
 [docs/DURABILITY.md](DURABILITY.md): producer acks fire only after the lane
 segment and the commit journal entry are synced; consumer delivery is
 at-least-once behind the durable watermark.
@@ -9,11 +9,11 @@ at-least-once behind the durable watermark.
 ## Limits and admission control
 
 - **Connection limit** — `ServerConfig::max_connections` (default 128,
-  `CHRONOS_MAX_CONNECTIONS` in the binary). A `tokio::sync::Semaphore` permit
+  `QUNE_MAX_CONNECTIONS` in the binary). A `tokio::sync::Semaphore` permit
   is held for the life of each connection; excess connections are accepted at
   the TCP level and immediately dropped (counted, see below) rather than
   queued unboundedly.
-- **Idle timeout** — `ServerConfig::idle_timeout` (`CHRONOS_IDLE_TIMEOUT_SECS`
+- **Idle timeout** — `ServerConfig::idle_timeout` (`QUNE_IDLE_TIMEOUT_SECS`
   in the binary, unset by default). A connection that produces no complete
   frame within the window is closed and the timeout is counted. The read is
   raced against the timer, so a partial frame at expiry is discarded.
@@ -41,7 +41,7 @@ exits) and the existing `graceful_shutdown_with_idle_client`.
 
 ## Metrics and tracing
 
-`chronos_mq::metrics::Metrics` (lock-free `AtomicU64` counters, `Relaxed`
+`qune::metrics::Metrics` (lock-free `AtomicU64` counters, `Relaxed`
 ordering — each is a pure counter/gauge, no cross-counter invariant except
 `lag_records = admitted - retired` computed at snapshot):
 
@@ -58,9 +58,9 @@ ordering — each is a pure counter/gauge, no cross-counter invariant except
 | `lag_records` (snapshot) | admitted − retired at snapshot time |
 
 `Metrics::prometheus()` renders all of them in Prometheus text format
-(`chronos_*`). Wire it into `DispatcherConfig::metrics` and
+(`qune_*`). Wire it into `DispatcherConfig::metrics` and
 `ServerConfig::metrics`; the shipped binary sets both and prints a snapshot
-at exit (`CHRONOS_MAX_CONNECTIONS`, `CHRONOS_IDLE_TIMEOUT_SECS` env vars).
+at exit (`QUNE_MAX_CONNECTIONS`, `QUNE_IDLE_TIMEOUT_SECS` env vars).
 
 Structured tracing uses `tracing` + `tracing-subscriber` (`RUST_LOG`-style
 filtering via the subscriber default; journal recovery, frame rejections,

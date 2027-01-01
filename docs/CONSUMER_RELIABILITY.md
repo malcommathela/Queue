@@ -158,9 +158,10 @@ delivered into a response the client would reject.
 
 Defaults: ack timeout 30 s, max attempts 5, initial retry delay 200 ms,
 max retry delay 30 s, max in-flight per group/partition 256. In `main`
-these are overridable via `CHRONOS_CONSUMER_ACK_TIMEOUT_MS`,
-`CHRONOS_CONSUMER_MAX_ATTEMPTS`, `CHRONOS_CONSUMER_INITIAL_RETRY_DELAY_MS`,
-`CHRONOS_CONSUMER_MAX_RETRY_DELAY_MS` and `CHRONOS_CONSUMER_MAX_IN_FLIGHT`.
+these are overridable via `QUNE_CONSUMER_ACK_TIMEOUT_MS` (legacy
+`CHRONOS_`-prefixed names are accepted as aliases),
+`QUNE_CONSUMER_MAX_ATTEMPTS`, `QUNE_CONSUMER_INITIAL_RETRY_DELAY_MS`,
+`QUNE_CONSUMER_MAX_RETRY_DELAY_MS` and `QUNE_CONSUMER_MAX_IN_FLIGHT`.
 
 ## Dead-letter queue
 

@@ -30,14 +30,14 @@
    "updated": 1,
    "link": null,
    "locked": false,
-   "text": "chronos-mq architecture (Rust message broker)",
+   "text": "Qune architecture (Rust message broker)",
    "fontSize": 28,
    "fontFamily": 1,
    "textAlign": "left",
    "verticalAlign": "top",
    "baseline": 28,
    "containerId": null,
-   "originalText": "chronos-mq architecture (Rust message broker)",
+   "originalText": "Qune architecture (Rust message broker)",
    "lineHeight": 1.25
   },
   {

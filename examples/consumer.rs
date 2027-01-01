@@ -4,9 +4,9 @@
 //! Reads only durably-committed records behind the group offset, then
 //! commits through each delivered record (at-least-once: a crash before
 //! commit causes redelivery).
-use chronos_mq::commit::{CommitJournal, DurableVisibility};
-use chronos_mq::consumer::{GroupId, GroupReader};
-use chronos_mq::storage::{PartitionId, SegmentConfig};
+use qune::commit::{CommitJournal, DurableVisibility};
+use qune::consumer::{GroupId, GroupReader};
+use qune::storage::{PartitionId, SegmentConfig};
 use std::env;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -32,7 +32,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         &root,
         group.clone(),
         partition,
-        visibility.clone() as Arc<dyn chronos_mq::consumer::VisibilityBoundary>,
+        visibility.clone() as Arc<dyn qune::consumer::VisibilityBoundary>,
         SegmentConfig::default(),
     )
     .await?;
