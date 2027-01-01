@@ -77,6 +77,14 @@ synced.
    itself, and needs a majority of grants from voters whose logs are
    not more up-to-date (`src/replication.rs`: term-then-index
    comparison). Randomized timeouts desynchronise candidates.
+   *Current-term commitment wording (corrected)*: only entries from
+   the leader's **current term** count toward the majority-commit
+   rule in the classic Raft proof (commit-by-counting-replicas);
+   older-term entries become committed only indirectly, when a
+   current-term entry that follows them is committed. The original
+   CodeRabbit wording implied any majority-replicated entry in any
+   term is committed. OpenRaft implements the correct rule; the
+   oracle (`src/replication.rs`) is consistent with it.
 6. **Stale leaders**: a leader that discovers a higher term (RPC reply,
    heartbeat failure with higher term) steps down immediately, stops
    acking, and marks the pipeline Unhealthy. Followers reject appends
@@ -88,6 +96,12 @@ synced.
    the leader’s prev-log check), then accepts AppendEntries from the
    leader’s nextIndex, repairing gaps via conflict hints
    (`check_append`/`reconcile_append` semantics in `src/replication.rs`).
+   *Matches the implementation*: `reconcile_append` keeps the prefix
+   through `prev_index`, keeps existing entries whose terms match the
+   incoming batch (including empty heartbeats and delayed, fully
+   matching appends — a valid suffix beyond the batch is preserved),
+   and truncates only at the **first** conflicting term, then appends
+   the remainder. Regression: `reconcile_preserves_matching_suffix_on_empty_and_prefix_appends`.
 8. **Producer dedup across failover**: dedup mappings live inside commit
    journal entries, which are replication-committed before ack. A new
    leader’s journal therefore contains every acked mapping; recovery
@@ -115,6 +129,14 @@ synced.
     therefore be a log entry that takes effect at a specific global
     sequence boundary: entries before it route by the old epoch, entries
     after by the new one. No entry may be routed by two epochs.
+    *Current status*: partition count is fixed at startup and not
+    migrated (see §7 limitations). Cross-partition routing migration
+    would additionally need a **drain/barrier guarantee**: stop
+    admitting under the old epoch, wait until all in-flight entries
+    under it are committed *and applied* on a majority, then switch
+    epoch atomically in the log. Until that barrier exists, routing
+    changes are a restart-time, all-nodes-simultaneous configuration
+    change, not a rolling one.
 
 ## 0. Library evaluation and selection (Phase 0, Issue #28 follow-up)
 
@@ -335,12 +357,36 @@ real-process harness (`tests/multi_process_harness.rs` +
 `tests/cluster_failures.rs`: start, leader kill/restart, repeated
 leader failure, minority-partition produce refusal).
 
-**Limitations:** static membership (no joint consensus / add-node);
-followers do not serve reads (leader-only serving; other nodes refuse
-consumer ops via `broker_coordinator` returning `None`); partition
-count fixed at startup; snapshot transfer implemented in the state
-machine and triggered automatically (`LogsSinceLast(1000)`), retention
-manifests included in snapshots; no TLS/auth on Raft RPC (trusted
-network assumed); performance: each produce pays one Raft round-trip +
-majority sync, overt overhead vs single-node is expected and must be
-measured per deployment (see docs/BENCHMARK.md patterns).
+**Phase 2 additions (all real multi-process, deterministic fault
+injection — framing-aware TCP proxy holding/dropping/replaying Raft
+RPC between live processes, not kill-only simulation):**
+
+| Test file | Scenario | Proves |
+| --- | --- | --- |
+| `tests/cluster_partitions.rs` | 2/1 partition both directions; stale former leader produce attempts; dropped/delayed/replayed RPCs; lagging follower catch-up; ACK-boundary kill (kill after ACK, retry same producer seq) | minority never ACKs; majority keeps committing; dedup returns DUPLICATE not reuse; no divergent committed histories after heal |
+| `tests/cluster_consumers.rs` | consumer join/fetch/ack across leader kill; stale-generation fencing; DLQ nack loop to `DELIVERY_DEAD_LETTERED`; leave + ownership transfer | acked offsets never redeliver; at-least-once redelivery of unacked; DLQ frame present on **every** node's `dead-letter.journal` before resolution; old-epoch heartbeat fenced |
+| `tests/cluster_snapshots.rs` | isolate lagging follower, produce 1,160 entries past `LogsSinceLast(1000)`, heal + restart follower, restart leader | snapshot/compaction + rejoin preserve full history; no global sequence reuse (1,171 fetched, all distinct); old seqs never re-commit |
+
+Product fixes required by those proofs: SM-authoritative
+sequence/offset/duplicate adoption on failover (`8080cd8`); bounded
+`propose` retry across election transients (`8080cd8`); group
+responses carry per-partition generations v2 (`2a76b04`); session
+release durable+replicated and rebalance reactivation of
+owned-but-inactive partitions after failover (`2a76b04`); log-store
+purge rewrite fix (Windows append-handle `ERROR_ACCESS_DENIED` killed
+RaftCore at first purge) and `allow_log_reversion` (`f5afedc`).
+
+**Benchmarks (Phase 2, same machine, release build):**
+`src/bin/cluster_bench.rs` drives a closed-loop sequential producer
+through `ClusterNode::propose` on an in-process 3-node cluster —
+every ACK waits for majority commit + apply. 2,000 records:
+~49 rec/s, p50 ≈ 19 ms, p95 ≈ 30 ms, p99 ≈ 39 ms (one repeat run
+saw 3 transient election-race errors after 800 ms backoff retries
+exhausted; treat p99 with care). Failover recovery (leader shutdown
+→ next successful ACK): ≈ 4 s. Replication convergence after burst:
+&lt; 4 ms. Single-node reference (Phase 1, `v2_production_bench
+--quick`, concurrent producers): ~285–302 rec/s, p50 ≈ 15 ms —
+**different concurrency model**, so compare latencies, not raw
+throughput: cluster mode adds a majority round-trip per produce.
+In-process nodes share one CPU; multi-host numbers will differ.
+No zero-loss HA claim is made beyond the tested scenarios above.
