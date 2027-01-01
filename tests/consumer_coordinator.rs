@@ -282,7 +282,7 @@ async fn max_attempts_durably_dead_letters_and_advances() {
         max_attempts: 2,
         ..consumer_config()
     };
-    let coordinator = open(&root, visibility.clone(), config.clone(), clock.clone()).await;
+    let coordinator = open(&root, visibility.clone(), config, clock.clone()).await;
     let joined = coordinator.join(&group("g"), partition).await.unwrap();
     let mut delivered = coordinator
         .fetch(&group("g"), partition, joined.generation, 1)
@@ -413,7 +413,7 @@ async fn crash_between_dlq_and_journal_reconciles_without_duplicate() {
         max_attempts: 1,
         ..consumer_config()
     };
-    let coordinator = open(&root, visibility.clone(), config.clone(), clock.clone()).await;
+    let coordinator = open(&root, visibility.clone(), config, clock.clone()).await;
     let joined = coordinator.join(&group("g"), partition).await.unwrap();
     let delivered = coordinator
         .fetch(&group("g"), partition, joined.generation, 1)
@@ -738,7 +738,7 @@ async fn compaction_preserves_state() {
         journal_compact_bytes: 128,
         ..consumer_config()
     };
-    let coordinator = open(&root, visibility.clone(), config.clone(), clock.clone()).await;
+    let coordinator = open(&root, visibility.clone(), config, clock.clone()).await;
     let joined = coordinator.join(&group("g"), partition).await.unwrap();
     let delivered = coordinator
         .fetch(&group("g"), partition, joined.generation, 3)
@@ -869,7 +869,7 @@ fn retry_delay_is_bounded_and_grows() {
     let first = chronos_mq::consumer_coordinator::retry_delay_ms(&config, 1, 7, 0);
     let third = chronos_mq::consumer_coordinator::retry_delay_ms(&config, 3, 7, 0);
     let tenth = chronos_mq::consumer_coordinator::retry_delay_ms(&config, 10, 7, 0);
-    assert!(first >= 100 && first <= 125);
+    assert!((100..=125).contains(&first));
     assert!(third > first);
     assert!(tenth <= 350);
 }

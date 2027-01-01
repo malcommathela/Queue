@@ -674,10 +674,7 @@ fn apply_journal_entry(
             let generation = cursor.u64()?;
             let group = cursor.group()?;
             cursor.finish()?;
-            let state = inner
-                .groups
-                .entry((group, partition))
-                .or_insert_with(GroupState::default);
+            let state = inner.groups.entry((group, partition)).or_default();
             if generation > state.generation {
                 state.generation = generation;
             }
@@ -693,10 +690,7 @@ fn apply_journal_entry(
             let group = cursor.group()?;
             cursor.finish()?;
             let deadline = delivered_at.saturating_add(inner.ack_timeout_ms);
-            let state = inner
-                .groups
-                .entry((group, partition))
-                .or_insert_with(GroupState::default);
+            let state = inner.groups.entry((group, partition)).or_default();
             if generation > state.generation {
                 state.generation = generation;
             }
@@ -725,10 +719,7 @@ fn apply_journal_entry(
             let offset = cursor.u64()?;
             let group = cursor.group()?;
             cursor.finish()?;
-            let state = inner
-                .groups
-                .entry((group, partition))
-                .or_insert_with(GroupState::default);
+            let state = inner.groups.entry((group, partition)).or_default();
             state.pending.remove(&offset);
             if offset >= state.committed.0 {
                 state.resolved.insert(offset);
@@ -747,10 +738,7 @@ fn apply_journal_entry(
             let _reason = cursor.take(reason_len)?;
             cursor.finish()?;
             let group = _group;
-            let state = inner
-                .groups
-                .entry((group, partition))
-                .or_insert_with(GroupState::default);
+            let state = inner.groups.entry((group, partition)).or_default();
             state.pending.insert(
                 offset,
                 Pending {
@@ -775,10 +763,7 @@ fn apply_journal_entry(
             let _timestamp = cursor.u64()?;
             let group = cursor.group()?;
             cursor.finish()?;
-            let state = inner
-                .groups
-                .entry((group, partition))
-                .or_insert_with(GroupState::default);
+            let state = inner.groups.entry((group, partition)).or_default();
             state.pending.remove(&offset);
             if offset >= state.committed.0 {
                 state.resolved.insert(offset);
@@ -790,10 +775,7 @@ fn apply_journal_entry(
             let offset = LogOffset(cursor.u64()?);
             let group = cursor.group()?;
             cursor.finish()?;
-            let state = inner
-                .groups
-                .entry((group, partition))
-                .or_insert_with(GroupState::default);
+            let state = inner.groups.entry((group, partition)).or_default();
             if offset > state.committed {
                 state.committed = offset;
             }
@@ -972,7 +954,7 @@ impl ConsumerCoordinator {
             let state = inner
                 .groups
                 .entry((entry.group.clone(), entry.partition))
-                .or_insert_with(GroupState::default);
+                .or_default();
             state.pending.remove(&entry.offset.0);
             if entry.offset.0 >= state.committed.0 {
                 state.resolved.insert(entry.offset.0);
@@ -1026,8 +1008,10 @@ impl ConsumerCoordinator {
             return Ok(());
         }
         let legacy = load_committed(&self.root, group, partition).await?;
-        let mut state = GroupState::default();
-        state.committed = legacy;
+        let mut state = GroupState {
+            committed: legacy,
+            ..GroupState::default()
+        };
         state.prune_below_committed();
         inner.groups.insert(key, state);
         Ok(())
@@ -1218,6 +1202,24 @@ impl ConsumerCoordinator {
         self.dlq.lock().await.entries.clone()
     }
 
+    fn check_session(
+        &self,
+        inner: &Inner,
+        group: &GroupId,
+        partition: PartitionId,
+        generation: u64,
+    ) -> Result<(), CoordinatorError> {
+        let state = inner
+            .groups
+            .get(&(group.clone(), partition))
+            .expect("group ensured");
+        if !state.session_active || state.generation != generation {
+            self.fencing_failure();
+            return Err(CoordinatorError::StaleSession);
+        }
+        Ok(())
+    }
+
     pub async fn fetch(
         &self,
         group: &GroupId,
@@ -1227,10 +1229,11 @@ impl ConsumerCoordinator {
     ) -> Result<Vec<DeliveredRecord>, CoordinatorError> {
         let mut inner = self.inner.lock().await;
         self.ensure_group(&mut inner, group, partition).await?;
+        self.check_session(&inner, group, partition, generation)?;
         let now_ms = self.now_ms();
         self.sweep_locked(&mut inner, group, partition, now_ms)
             .await?;
-        let (committed, active, current_generation, next_offset, capacity) = {
+        let (committed, next_offset, capacity) = {
             let state = inner
                 .groups
                 .get(&(group.clone(), partition))
@@ -1240,18 +1243,8 @@ impl ConsumerCoordinator {
                 .max_in_flight
                 .saturating_sub(state.in_flight_count())
                 .min(max_records as usize);
-            (
-                state.committed,
-                state.session_active,
-                state.generation,
-                state.next_offset,
-                capacity,
-            )
+            (state.committed, state.next_offset, capacity)
         };
-        if !active || generation != current_generation {
-            self.fencing_failure();
-            return Err(CoordinatorError::StaleSession);
-        }
         if capacity == 0 {
             return Ok(Vec::new());
         }
@@ -1380,19 +1373,9 @@ impl ConsumerCoordinator {
     ) -> Result<AckOutcome, CoordinatorError> {
         let mut inner = self.inner.lock().await;
         self.ensure_group(&mut inner, group, partition).await?;
+        self.check_session(&inner, group, partition, generation)?;
         self.sweep_locked(&mut inner, group, partition, self.now_ms())
             .await?;
-        let (committed_before, active, current_generation) = {
-            let state = inner
-                .groups
-                .get(&(group.clone(), partition))
-                .expect("group ensured");
-            (state.committed, state.session_active, state.generation)
-        };
-        if !active || generation != current_generation {
-            self.fencing_failure();
-            return Err(CoordinatorError::StaleSession);
-        }
         let pending = {
             let state = inner
                 .groups
@@ -1443,7 +1426,6 @@ impl ConsumerCoordinator {
                 self.gauge_dec(&metrics.consumer_in_flight);
             }
         }
-        let _ = committed_before;
         self.mirror_committed(group, partition, committed, advanced)
             .await;
         self.maybe_compact(&mut inner).await;
@@ -1464,19 +1446,9 @@ impl ConsumerCoordinator {
     ) -> Result<AckOutcome, CoordinatorError> {
         let mut inner = self.inner.lock().await;
         self.ensure_group(&mut inner, group, partition).await?;
+        self.check_session(&inner, group, partition, generation)?;
         self.sweep_locked(&mut inner, group, partition, self.now_ms())
             .await?;
-        let (active, current_generation) = {
-            let state = inner
-                .groups
-                .get(&(group.clone(), partition))
-                .expect("group ensured");
-            (state.session_active, state.generation)
-        };
-        if !active || generation != current_generation {
-            self.fencing_failure();
-            return Err(CoordinatorError::StaleSession);
-        }
         let pending = {
             let state = inner
                 .groups
@@ -1573,6 +1545,7 @@ impl ConsumerCoordinator {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn journal_retry(
         &self,
         inner: &mut Inner,
@@ -1621,6 +1594,7 @@ impl ConsumerCoordinator {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn deadletter_locked(
         &self,
         inner: &mut Inner,
