@@ -579,13 +579,38 @@ pub fn parse_heartbeat(body: &[u8]) -> Result<(u64, String, String), FrameError>
 }
 
 pub fn encode_group_response(opcode: u8, epoch: u64, owned: &[u32], status: u8) -> Vec<u8> {
-    let mut body = Vec::with_capacity(8 + 4 + owned.len() * 4 + 1);
+    encode_group_response_v2(
+        opcode,
+        epoch,
+        &owned.iter().map(|p| (*p, 0u64)).collect::<Vec<_>>(),
+        status,
+    )
+}
+
+/// Group response carrying per-partition generations. Fetch/ack/nack
+/// frames require the generation for fencing, but the legacy response
+/// (epoch + owned partitions + status) gave clients no way to learn
+/// it over the wire — in cluster mode that made reliable fetch
+/// impossible after a join. This v2 layout appends, after the status
+/// byte, count (partition u32, generation u64) pairs in the same
+/// order as owned. parse_group_response accepts both forms.
+pub fn encode_group_response_v2(
+    opcode: u8,
+    epoch: u64,
+    owned: &[(u32, u64)],
+    status: u8,
+) -> Vec<u8> {
+    let mut body = Vec::with_capacity(8 + 4 + owned.len() * 4 + 1 + owned.len() * 12);
     body.extend_from_slice(&epoch.to_be_bytes());
     body.extend_from_slice(&(owned.len() as u32).to_be_bytes());
-    for partition in owned {
+    for (partition, _) in owned {
         body.extend_from_slice(&partition.to_be_bytes());
     }
     body.push(status);
+    for (partition, generation) in owned {
+        body.extend_from_slice(&partition.to_be_bytes());
+        body.extend_from_slice(&generation.to_be_bytes());
+    }
     frame_wrap(opcode, &body)
 }
 
@@ -597,7 +622,8 @@ pub fn parse_group_response(body: &[u8]) -> Result<(u64, Vec<u32>, u8), FrameErr
     }
     let epoch = be_u64(&body[0..8]);
     let count = be_u32(&body[8..12]) as usize;
-    if 12 + count * 4 + 1 != body.len() {
+    let legacy_len = 12 + count * 4 + 1;
+    if body.len() != legacy_len && body.len() != legacy_len + count * 12 {
         return Err(FrameError::InconsistentLengths {
             frame_len: body.len(),
             key_len: count,
@@ -608,7 +634,66 @@ pub fn parse_group_response(body: &[u8]) -> Result<(u64, Vec<u32>, u8), FrameErr
     for i in 0..count {
         owned.push(be_u32(&body[12 + i * 4..16 + i * 4]));
     }
-    Ok((epoch, owned, body[body.len() - 1]))
+    Ok((epoch, owned, body[12 + count * 4]))
+}
+
+/// Parse a v2 group response, returning (epoch, owned with generations,
+/// status). Accepts the legacy layout too (generations default to 0).
+#[allow(clippy::type_complexity)]
+pub fn parse_group_response_v2(body: &[u8]) -> Result<(u64, Vec<(u32, u64)>, u8), FrameError> {
+    if body.len() < 13 {
+        return Err(FrameError::InvalidFrameLength {
+            frame_len: body.len(),
+        });
+    }
+    let epoch = be_u64(&body[0..8]);
+    let count = be_u32(&body[8..12]) as usize;
+    let legacy_len = 12 + count * 4 + 1;
+    if body.len() != legacy_len && body.len() != legacy_len + count * 12 {
+        return Err(FrameError::InconsistentLengths {
+            frame_len: body.len(),
+            key_len: count,
+            value_len: 0,
+        });
+    }
+    let status = body[12 + count * 4];
+    let mut owned = Vec::with_capacity(count);
+    for i in 0..count {
+        let partition = be_u32(&body[12 + i * 4..16 + i * 4]);
+        let generation = if body.len() == legacy_len {
+            0
+        } else {
+            let base = legacy_len + i * 12;
+            be_u64(&body[base + 4..base + 12])
+        };
+        owned.push((partition, generation));
+    }
+    Ok((epoch, owned, status))
+}
+
+#[cfg(test)]
+mod group_response_tests {
+    use super::*;
+    #[test]
+    fn group_response_v2_roundtrips_generations_and_legacy_parse() {
+        let frame = encode_group_response_v2(
+            OP_JOIN_GROUP_V2_RESPONSE,
+            7,
+            &[(0, 11), (2, 13)],
+            DELIVERY_OK,
+        );
+        let (epoch, owned, status) = parse_group_response_v2(&frame[5..]).unwrap();
+        assert_eq!(epoch, 7);
+        assert_eq!(owned, vec![(0, 11), (2, 13)]);
+        assert_eq!(status, DELIVERY_OK);
+        // Legacy parser still accepts the extended layout.
+        let (epoch, partitions, status) = parse_group_response(&frame[5..]).unwrap();
+        assert_eq!((epoch, partitions, status), (7, vec![0, 2], DELIVERY_OK));
+        // Legacy layout parses with zero generations.
+        let legacy = encode_group_response(OP_HEARTBEAT_RESPONSE, 3, &[1], DELIVERY_OK);
+        let (_, owned, _) = parse_group_response_v2(&legacy[5..]).unwrap();
+        assert_eq!(owned, vec![(1, 0)]);
+    }
 }
 
 pub fn encode_join_ack(partition: u32, generation: u64, committed: u64, status: u8) -> Vec<u8> {

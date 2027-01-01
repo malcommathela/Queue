@@ -4,12 +4,12 @@ use crate::consumer_coordinator::{ConsumerCoordinator, CoordinatorError, MemberI
 use crate::frame::{read_frame, FrameError, FrameLimits, RawMessage};
 use crate::metrics::Metrics;
 use crate::netproto::{
-    encode_delivery_response, encode_group_response, encode_join_ack, encode_produce_ack,
-    parse_commit, parse_delivery_ack, parse_delivery_nack, parse_fetch, parse_heartbeat,
-    parse_join_group, parse_join_group_v2, parse_produce, parse_reliable_fetch, read_v2_frame,
-    ProduceAck, ACK_ERROR, DELIVERY_DEAD_LETTERED, DELIVERY_DUPLICATE, DELIVERY_ERROR,
-    DELIVERY_INVALID, DELIVERY_OFFSET_EXPIRED, DELIVERY_OK, DELIVERY_STALE_SESSION, MAX_V2_BODY,
-    OP_COMMIT_OFFSET, OP_DELIVERY_ACK, OP_DELIVERY_ACK_RESPONSE, OP_DELIVERY_NACK,
+    encode_delivery_response, encode_group_response, encode_group_response_v2, encode_join_ack,
+    encode_produce_ack, parse_commit, parse_delivery_ack, parse_delivery_nack, parse_fetch,
+    parse_heartbeat, parse_join_group, parse_join_group_v2, parse_produce, parse_reliable_fetch,
+    read_v2_frame, ProduceAck, ACK_ERROR, DELIVERY_DEAD_LETTERED, DELIVERY_DUPLICATE,
+    DELIVERY_ERROR, DELIVERY_INVALID, DELIVERY_OFFSET_EXPIRED, DELIVERY_OK, DELIVERY_STALE_SESSION,
+    MAX_V2_BODY, OP_COMMIT_OFFSET, OP_DELIVERY_ACK, OP_DELIVERY_ACK_RESPONSE, OP_DELIVERY_NACK,
     OP_DELIVERY_NACK_RESPONSE, OP_FETCH, OP_HEARTBEAT, OP_HEARTBEAT_RESPONSE, OP_JOIN_GROUP,
     OP_JOIN_GROUP_V2, OP_JOIN_GROUP_V2_RESPONSE, OP_LEAVE_GROUP, OP_LEAVE_GROUP_RESPONSE,
     OP_PRODUCE, OP_RELIABLE_FETCH, OP_RELIABLE_FETCH_RESPONSE,
@@ -533,12 +533,12 @@ async fn handle_join_group_v2(
         .await
     {
         Ok(outcome) => {
-            let owned: Vec<u32> = outcome.owned.iter().map(|(p, _)| p.0).collect();
+            let owned: Vec<(u32, u64)> = outcome.owned.iter().map(|(p, g)| (p.0, *g)).collect();
             for (partition, generation) in &outcome.owned {
                 sessions.push((group.clone(), *partition, *generation));
             }
             group_sessions.push((group, member_id, outcome.epoch));
-            encode_group_response(
+            encode_group_response_v2(
                 OP_JOIN_GROUP_V2_RESPONSE,
                 outcome.epoch,
                 &owned,
@@ -575,11 +575,11 @@ async fn handle_heartbeat(
     };
     match coordinator.heartbeat(&group, &member_id, epoch).await {
         Ok(outcome) => {
-            let owned: Vec<u32> = outcome.owned.iter().map(|(p, _)| p.0).collect();
+            let owned: Vec<(u32, u64)> = outcome.owned.iter().map(|(p, g)| (p.0, *g)).collect();
             for (partition, generation) in &outcome.owned {
                 sessions.push((group.clone(), *partition, *generation));
             }
-            encode_group_response(OP_HEARTBEAT_RESPONSE, outcome.epoch, &owned, DELIVERY_OK)
+            encode_group_response_v2(OP_HEARTBEAT_RESPONSE, outcome.epoch, &owned, DELIVERY_OK)
         }
         Err(error) => {
             let status = delivery_status(&error);

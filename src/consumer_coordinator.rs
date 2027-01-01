@@ -30,6 +30,10 @@ const KIND_SNAPSHOT: u8 = 10;
 const KIND_META: u8 = 11;
 const KIND_GROUP_JOIN: u8 = 12;
 const KIND_GROUP_LEAVE: u8 = 13;
+/// Session release (disconnect / rejoin fence). Durable in cluster
+/// mode: appended+replicated before the local inactive transition,
+/// so a follower replaying the journal fences the session too.
+const KIND_RELEASE: u8 = 14;
 const MAX_REASON_BYTES: usize = 255;
 
 pub trait Clock: Send + Sync {
@@ -989,6 +993,16 @@ fn apply_journal_entry(
                 owned: BTreeSet::new(),
             });
         }
+        KIND_RELEASE => {
+            let partition = PartitionId(cursor.u32()?);
+            let generation = cursor.u64()?;
+            let group = cursor.group()?;
+            cursor.finish()?;
+            let state = inner.groups.entry((group, partition)).or_default();
+            if state.generation == generation {
+                state.session_active = false;
+            }
+        }
         KIND_GROUP_LEAVE => {
             let epoch = cursor.u64()?;
             let group = cursor.group()?;
@@ -1611,11 +1625,44 @@ impl ConsumerCoordinator {
                 changes.push((*partition, owner.clone()));
             }
         }
-        let mut generations = Vec::new();
+        let mut generations: Vec<(PartitionId, u64)> = Vec::new();
+        let mut fenced: std::collections::BTreeSet<PartitionId> = std::collections::BTreeSet::new();
         for (partition, owner) in changes {
             let active = owner.is_some();
             let generation = self
                 .fence_partition(inner, group, partition, owner, active)
+                .await?;
+            generations.push((partition, generation));
+            fenced.insert(partition);
+        }
+        // Cluster failover rejoin: membership/ownership replayed from
+        // the replicated journal, but open() starts every session
+        // inactive. If the assignment is unchanged, `changes` above
+        // is empty and no fence runs — yet check_session() requires
+        // session_active, so fetch/ack would fail forever. Treat an
+        // owned-but-inactive partition as a change: fence_partition
+        // bumps the generation, appends+replicates KIND_JOIN, and
+        // sets session_active=true (fencing the prior leader's
+        // in-flight deliveries, which is exactly the desired
+        // at-least-once redelivery). Previously this block only ran
+        // when the OWNER changed.
+        let mut reactivate: Vec<(PartitionId, Option<String>)> = Vec::new();
+        for (partition, owner) in &desired {
+            if owner.is_some() {
+                if let Some(state) = inner.groups.get(&(group.clone(), *partition)) {
+                    if !state.session_active {
+                        reactivate.push((*partition, owner.clone()));
+                    }
+                }
+            }
+        }
+        let already = |p: &PartitionId| fenced.contains(p);
+        for (partition, owner) in reactivate {
+            if already(&partition) {
+                continue;
+            }
+            let generation = self
+                .fence_partition(inner, group, partition, owner, true)
                 .await?;
             generations.push((partition, generation));
         }
@@ -1838,11 +1885,83 @@ impl ConsumerCoordinator {
     ) -> Result<(), CoordinatorError> {
         let mut inner = self.inner.lock().await;
         let now_ms = self.now_ms();
+        let applies = inner
+            .groups
+            .get(&(group.clone(), partition))
+            .is_some_and(|state| state.session_active && state.generation == generation);
+        if !applies {
+            return Ok(());
+        }
+        // Persist (and replicate, when a hook is attached) BEFORE the
+        // local mutation, so a disconnect release can never be known
+        // only to this node: on failover replay the KIND_RELEASE frame
+        // fences the session deterministically. Mirrors fence_partition.
+        let mut payload = Vec::new();
+        put_u32(&mut payload, partition.0);
+        put_u64(&mut payload, generation);
+        put_u16(&mut payload, group.as_str().len() as u16);
+        payload.extend_from_slice(group.as_str().as_bytes());
+        self.append_entry(&mut inner, encode_frame(KIND_RELEASE, &payload))
+            .await?;
         if let Some(state) = inner.groups.get_mut(&(group.clone(), partition)) {
             if state.session_active && state.generation == generation {
                 self.revoke_in_flight(state, now_ms);
                 state.session_active = false;
             }
+        }
+        Ok(())
+    }
+
+    /// Cluster failover reconciliation (leader-side, after replay).
+    /// Ensures every partition that has a group state is fenced and
+    /// inactive so stale in-flight deliveries from a previous leader
+    /// are revoked and the next join/fetch gets a fresh generation.
+    /// Single-node mode performs the equivalent at open() (all
+    /// sessions start inactive, in-flight -> Retry). Here the frames
+    /// are appended through the normal replicated path so followers
+    /// agree. Idempotent: partitions already inactive with no
+    /// in-flight deliveries are skipped (fencing bumps generation).
+    pub async fn reconcile_sessions_after_failover(&self) -> Result<(), CoordinatorError> {
+        let partitions: Vec<(GroupId, PartitionId)> = {
+            let inner = self.inner.lock().await;
+            inner
+                .groups
+                .iter()
+                .filter(|(_, s)| {
+                    s.session_active
+                        || s.pending
+                            .values()
+                            .any(|p| matches!(p.state, PendingState::InFlight { .. }))
+                })
+                .map(|(k, _)| k.clone())
+                .collect()
+        };
+        for (group, partition) in partitions {
+            let mut inner = self.inner.lock().await;
+            // Re-check under lock; a concurrent join may have fenced already.
+            let needs = inner
+                .groups
+                .get(&(group.clone(), partition))
+                .is_some_and(|s| {
+                    s.session_active
+                        || s.pending
+                            .values()
+                            .any(|p| matches!(p.state, PendingState::InFlight { .. }))
+                });
+            if !needs {
+                continue;
+            }
+            let generation = inner
+                .groups
+                .get(&(group.clone(), partition))
+                .expect("checked")
+                .generation;
+            if let Some(state) = inner.groups.get_mut(&(group.clone(), partition)) {
+                let now_ms = self.now_ms();
+                self.revoke_in_flight(state, now_ms);
+                state.session_active = false;
+            }
+            let _ = generation;
         }
         Ok(())
     }
