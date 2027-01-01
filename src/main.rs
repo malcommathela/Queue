@@ -63,7 +63,7 @@ async fn main() -> io::Result<()> {
     let forwarder_tx = ingress_tx.clone();
     // Retained JoinHandle: the supervisor awaits the forwarder during
     // shutdown so ingress ownership is explicit, never detached.
-    let forwarder = tokio::spawn(async move {
+    let mut forwarder = tokio::spawn(async move {
         while let Some(message) = legacy_rx.recv().await {
             let converted = IngressMessage {
                 key: message.key,
@@ -342,7 +342,7 @@ async fn main() -> io::Result<()> {
     // The forwarder ends once the server's cloned legacy senders are gone
     // (server task finished above); await it (bounded) so its ingress
     // sender clone is released before we close ingress.
-    match tokio::time::timeout(SHUTDOWN_TIMEOUT, forwarder).await {
+    match tokio::time::timeout(SHUTDOWN_TIMEOUT, &mut forwarder).await {
         Ok(Ok(())) => {}
         Ok(Err(join_err)) => {
             tracing::error!(error = %join_err, "legacy forwarder task panicked");
@@ -350,18 +350,24 @@ async fn main() -> io::Result<()> {
         Err(_) => {
             tracing::error!(
                 timeout_secs = SHUTDOWN_TIMEOUT.as_secs(),
-                "legacy forwarder did not terminate within shutdown timeout"
+                "legacy forwarder did not terminate within shutdown timeout; aborting"
             );
+            forwarder.abort();
+            let _ = tokio::time::timeout(Duration::from_secs(5), &mut forwarder).await;
         }
     }
-    if let Some(retention_handle) = retention_handle {
-        match tokio::time::timeout(SHUTDOWN_TIMEOUT, retention_handle).await {
+    if let Some(mut retention_handle) = retention_handle {
+        match tokio::time::timeout(SHUTDOWN_TIMEOUT, &mut retention_handle).await {
             Ok(Ok(())) => {}
             Ok(Err(join_err)) => {
                 tracing::error!(error = %join_err, "retention task panicked");
             }
             Err(_) => {
-                tracing::error!("retention task did not terminate within shutdown timeout");
+                tracing::error!(
+                    "retention task did not terminate within shutdown timeout; aborting"
+                );
+                retention_handle.abort();
+                let _ = tokio::time::timeout(Duration::from_secs(5), &mut retention_handle).await;
             }
         }
     }

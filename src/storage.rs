@@ -863,6 +863,9 @@ pub struct SegmentedLog {
     recovery: RecoveryReport,
     seq_checkpoint_file: Option<File>,
     checkpoint_max: Option<u64>,
+    fail_next_append: bool,
+    fail_next_partial_append: bool,
+    fail_next_sync: bool,
 }
 
 fn max_sequence(a: Option<u64>, b: Option<u64>) -> Option<u64> {
@@ -974,6 +977,9 @@ impl SegmentedLog {
             recovery: report,
             seq_checkpoint_file,
             checkpoint_max,
+            fail_next_append: false,
+            fail_next_partial_append: false,
+            fail_next_sync: false,
         })
     }
 
@@ -995,6 +1001,18 @@ impl SegmentedLog {
 
     pub fn recovery(&self) -> RecoveryReport {
         self.recovery
+    }
+
+    pub fn fail_next_append(&mut self) {
+        self.fail_next_append = true;
+    }
+
+    pub fn fail_next_partial_append(&mut self) {
+        self.fail_next_partial_append = true;
+    }
+
+    pub fn fail_next_sync(&mut self) {
+        self.fail_next_sync = true;
     }
 
     async fn rotate(&mut self) -> Result<(), StorageError> {
@@ -1050,6 +1068,10 @@ impl SegmentedLog {
                 }
                 self.checkpoint_max = Some(sequence);
             }
+        }
+        if self.fail_next_sync {
+            self.fail_next_sync = false;
+            return Err(StorageError::Io(io::Error::other("injected sync failure")));
         }
         if let Some(file) = self.active.as_mut() {
             file.flush().await?;
@@ -1207,6 +1229,22 @@ impl SegmentedLog {
             let active = self.segments.last().unwrap();
             (active.base_offset, active.size_bytes)
         };
+        if self.fail_next_append {
+            self.fail_next_append = false;
+            return Err(StorageError::Io(io::Error::other(
+                "injected append failure",
+            )));
+        }
+        if self.fail_next_partial_append {
+            self.fail_next_partial_append = false;
+            let half = encoded.len() / 2;
+            if let Some(file) = self.active.as_mut() {
+                let _ = file.write_all(&encoded[..half]).await;
+            }
+            return Err(StorageError::Io(io::Error::other(
+                "injected partial append failure",
+            )));
+        }
         let file = self.active.as_mut().unwrap();
         file.write_all(&encoded).await?;
         let active = self.segments.last_mut().unwrap();

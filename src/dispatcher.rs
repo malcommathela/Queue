@@ -7,7 +7,7 @@ use crate::storage::{LogOffset, PartitionId, SegmentConfig, SegmentedLog, Storag
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::mpsc;
 use tokio::sync::Notify;
@@ -190,25 +190,94 @@ pub fn lane_for_key(key: &[u8], lane_count: usize) -> usize {
 /// Shared health state for one spawned pipeline. The dispatcher sets
 /// `failed` on any fatal error (lane/coordinator failure, panic, channel
 /// closure); `main` supervises on it and stops admission. Never cleared.
-#[derive(Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum HealthState {
+    #[default]
+    Starting,
+    Ready,
+    Unhealthy,
+    Stopped,
+}
+
+impl HealthState {
+    pub fn as_u8(&self) -> u8 {
+        match self {
+            Self::Starting => 0,
+            Self::Ready => 1,
+            Self::Unhealthy => 2,
+            Self::Stopped => 3,
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct PipelineHealth {
-    failed: AtomicBool,
+    state: std::sync::atomic::AtomicU8,
     notify: Notify,
+}
+
+impl Default for PipelineHealth {
+    fn default() -> Self {
+        Self {
+            state: std::sync::atomic::AtomicU8::new(HealthState::Starting.as_u8()),
+            notify: Notify::new(),
+        }
+    }
 }
 
 impl PipelineHealth {
     pub fn new() -> Self {
         Self::default()
     }
+    pub fn state(&self) -> HealthState {
+        match self.state.load(Ordering::SeqCst) {
+            1 => HealthState::Ready,
+            2 => HealthState::Unhealthy,
+            3 => HealthState::Stopped,
+            _ => HealthState::Starting,
+        }
+    }
+    pub fn mark_ready(&self) {
+        let _ = self.state.compare_exchange(
+            HealthState::Starting.as_u8(),
+            HealthState::Ready.as_u8(),
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+    }
     pub fn mark_failed(&self) {
-        self.failed.store(true, Ordering::SeqCst);
+        self.state
+            .store(HealthState::Unhealthy.as_u8(), Ordering::SeqCst);
         self.notify.notify_waiters();
     }
+    pub fn mark_stopped(&self) {
+        let mut current = self.state.load(Ordering::SeqCst);
+        loop {
+            if current == HealthState::Unhealthy.as_u8() {
+                return;
+            }
+            match self.state.compare_exchange(
+                current,
+                HealthState::Stopped.as_u8(),
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return,
+                Err(actual) => current = actual,
+            }
+        }
+    }
     pub fn is_failed(&self) -> bool {
-        self.failed.load(Ordering::SeqCst)
+        self.state() == HealthState::Unhealthy
     }
     pub fn is_healthy(&self) -> bool {
         !self.is_failed()
+    }
+    pub fn is_ready(&self) -> bool {
+        self.state() == HealthState::Ready
+    }
+    pub fn is_live(&self) -> bool {
+        matches!(self.state(), HealthState::Starting | HealthState::Ready)
     }
     /// Resolves once failure has been marked. Registration happens
     /// **before** the flag check: `enable()` registers this waiter with
@@ -289,6 +358,8 @@ async fn supervise(
         if let Some(m) = &metrics {
             m.inc(&m.pipeline_failures);
         }
+    } else {
+        health.mark_stopped();
     }
     result
 }
@@ -575,6 +646,7 @@ pub fn spawn_dispatcher_v2_supervised(
                 lock_buffer(&coordinator_buffer).finish()?;
                 Ok::<u64, DispatchError>(retired_total)
             });
+            health.mark_ready();
             let mut first_error: Option<DispatchError> = None;
             let mut sequence = start_sequence;
             let mut ingress_rx = ingress_rx;
@@ -869,6 +941,7 @@ fn spawn_pipeline(
                 lock_buffer(&coordinator_buffer).finish()?;
                 Ok::<u64, DispatchError>(retired_total)
             });
+            health.mark_ready();
             let mut first_error: Option<DispatchError> = None;
             let mut sequence = start_sequence;
             'ingress: while let Some(message) = ingress_rx.recv().await {
