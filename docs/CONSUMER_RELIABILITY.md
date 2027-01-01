@@ -122,6 +122,19 @@ configured, the previous direct offset-file behaviour is preserved.
 Existing v2 clients therefore keep working; new clients opt into reliable
 delivery via the 0x40–0x47 opcodes.
 
+One compatibility boundary: once a group/partition has joined through the
+reliable protocol (generation > 0, persisted), legacy `CommitOffset` for
+that group/partition is rejected with the current committed offset. This
+fail-closed rule prevents a legacy offset-only commit from skipping
+unacknowledged reliable deliveries; legacy-only groups are unaffected.
+
+Reliable fetch responses are bounded by the v2 frame limit
+(`MAX_V2_BODY`): the coordinator selects deliveries whose encoded size
+fits the budget before journaling any attempt. A single record that can
+never fit the frame (encoded size over budget, or a key longer than the
+protocol's u16 key length) is dead-lettered durably instead of being
+delivered into a response the client would reject.
+
 ## Retries
 
 - The attempt count for a delivery is journaled (synced) **before** the

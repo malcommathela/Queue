@@ -388,8 +388,13 @@ impl Metrics {
                 s.consumer_in_flight,
             ),
         ] {
+            let metric_type = if name.ends_with("_total") {
+                "counter"
+            } else {
+                "gauge"
+            };
             out.push_str(&format!(
-                "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {val}\n"
+                "# HELP {name} {help}\n# TYPE {name} {metric_type}\n{name} {val}\n"
             ));
         }
         out

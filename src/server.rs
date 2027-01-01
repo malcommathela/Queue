@@ -8,7 +8,7 @@ use crate::netproto::{
     parse_delivery_ack, parse_delivery_nack, parse_fetch, parse_join_group, parse_produce,
     parse_reliable_fetch, read_v2_frame, ProduceAck, ACK_ERROR, DELIVERY_DEAD_LETTERED,
     DELIVERY_DUPLICATE, DELIVERY_ERROR, DELIVERY_INVALID, DELIVERY_OK, DELIVERY_STALE_SESSION,
-    OP_COMMIT_OFFSET, OP_DELIVERY_ACK, OP_DELIVERY_ACK_RESPONSE, OP_DELIVERY_NACK,
+    MAX_V2_BODY, OP_COMMIT_OFFSET, OP_DELIVERY_ACK, OP_DELIVERY_ACK_RESPONSE, OP_DELIVERY_NACK,
     OP_DELIVERY_NACK_RESPONSE, OP_FETCH, OP_JOIN_GROUP, OP_PRODUCE, OP_RELIABLE_FETCH,
     OP_RELIABLE_FETCH_RESPONSE,
 };
@@ -505,7 +505,13 @@ async fn handle_reliable_fetch(broker: &V2Broker, body: &[u8]) -> Vec<u8> {
         return encode_response(partition_id, generation, DELIVERY_ERROR, &[]);
     };
     match coordinator
-        .fetch(&group, partition, generation, max_records)
+        .fetch_bounded(
+            &group,
+            partition,
+            generation,
+            max_records,
+            MAX_V2_BODY.saturating_sub(64),
+        )
         .await
     {
         Ok(records) => encode_response(partition_id, generation, DELIVERY_OK, &records),
@@ -805,7 +811,8 @@ async fn handle_v2_commit(broker: &V2Broker, body: &[u8]) -> Result<Vec<u8>, Str
             Ok(off) => Ok(encode_ack(0, off)),
             Err(
                 error @ (CoordinatorError::OffsetRegression { .. }
-                | CoordinatorError::BeyondVisible { .. }),
+                | CoordinatorError::BeyondVisible { .. }
+                | CoordinatorError::ReliableManagedGroup),
             ) => {
                 let _ = error;
                 let current = coordinator

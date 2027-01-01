@@ -83,8 +83,10 @@ async fn main() -> io::Result<()> {
     let consumer_config = ConsumerConfig {
         ack_timeout_ms: env_u64("CHRONOS_CONSUMER_ACK_TIMEOUT_MS")
             .unwrap_or(ConsumerConfig::default().ack_timeout_ms),
-        max_attempts: env_usize("CHRONOS_CONSUMER_MAX_ATTEMPTS")
-            .map(|value| value as u32)
+        max_attempts: std::env::var("CHRONOS_CONSUMER_MAX_ATTEMPTS")
+            .ok()
+            .and_then(|value| value.parse::<u32>().ok())
+            .filter(|value| *value > 0)
             .unwrap_or(ConsumerConfig::default().max_attempts),
         initial_retry_delay_ms: env_u64("CHRONOS_CONSUMER_INITIAL_RETRY_DELAY_MS")
             .unwrap_or(ConsumerConfig::default().initial_retry_delay_ms),

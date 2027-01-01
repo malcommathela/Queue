@@ -450,6 +450,11 @@ async fn crash_between_dlq_and_journal_reconciles_without_duplicate() {
     file.set_len(last_start as u64).await.unwrap();
     file.sync_all().await.unwrap();
     drop(file);
+    let mirror = root
+        .join("offsets")
+        .join("g")
+        .join("partition-000006.offset");
+    let _ = tokio::fs::remove_file(&mirror).await;
 
     let restarted = open(&root, visibility, config, clock).await;
     assert_eq!(restarted.dead_letters().await.len(), 1);
@@ -856,6 +861,111 @@ async fn poison_record_does_not_block_other_partition() {
         .await
         .unwrap();
     assert_eq!(coordinator.dead_letters().await.len(), 1);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn legacy_commit_rejected_for_reliable_managed_group() {
+    let root = temp_root("mixed-mode");
+    let partition = PartitionId(15);
+    let visibility = seed(&root, partition, 2, 0).await;
+    let clock = Arc::new(ManualClock::new(0));
+    let coordinator = open(&root, visibility, consumer_config(), clock).await;
+    let joined = coordinator.join(&group("g"), partition).await.unwrap();
+    let delivered = coordinator
+        .fetch(&group("g"), partition, joined.generation, 2)
+        .await
+        .unwrap();
+    coordinator
+        .release_session(&group("g"), partition, joined.generation)
+        .await
+        .unwrap();
+    let rejected = coordinator
+        .commit_through(&group("g"), partition, LogOffset(2), LogOffset(2))
+        .await
+        .unwrap_err();
+    assert!(matches!(rejected, CoordinatorError::ReliableManagedGroup));
+    assert_eq!(
+        coordinator
+            .committed_offset(&group("g"), partition)
+            .await
+            .unwrap(),
+        LogOffset::ZERO
+    );
+    let rejoined = coordinator.join(&group("g"), partition).await.unwrap();
+    let redelivered = coordinator
+        .fetch(&group("g"), partition, rejoined.generation, 2)
+        .await
+        .unwrap();
+    assert_eq!(redelivered.len(), delivered.len());
+    assert!(redelivered.iter().all(|record| record.attempt == 2));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn oversize_record_for_frame_budget_is_dead_lettered_not_delivered() {
+    let root = temp_root("frame-budget");
+    let partition = PartitionId(16);
+    let visibility = Arc::new(InMemoryVisibility::new());
+    let big_config = SegmentConfig {
+        max_segment_size: 1 << 20,
+        max_segment_age: None,
+        max_record_size: 1 << 20,
+    };
+    {
+        let mut log = SegmentedLog::open(&root, partition, big_config)
+            .await
+            .unwrap();
+        log.append(0, b"small-key", b"small-value").await.unwrap();
+        log.append(1, &vec![b'k'; 70_000], b"big-key-value")
+            .await
+            .unwrap();
+    }
+    visibility.advance(partition, LogOffset(2));
+    let clock = Arc::new(ManualClock::new(0));
+    let coordinator = ConsumerCoordinator::open(
+        &root,
+        big_config,
+        visibility,
+        consumer_config(),
+        clock,
+        None,
+    )
+    .await
+    .unwrap();
+    let joined = coordinator.join(&group("g"), partition).await.unwrap();
+    let delivered = coordinator
+        .fetch_bounded(&group("g"), partition, joined.generation, 10, 1024)
+        .await
+        .unwrap();
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].offset, LogOffset(0));
+    coordinator
+        .ack(
+            &group("g"),
+            partition,
+            joined.generation,
+            delivered[0].delivery_id,
+            delivered[0].offset,
+        )
+        .await
+        .unwrap();
+    let second = coordinator
+        .fetch_bounded(&group("g"), partition, joined.generation, 10, 1024)
+        .await
+        .unwrap();
+    assert!(second.is_empty());
+    let entries = coordinator.dead_letters().await;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].offset, LogOffset(1));
+    assert_eq!(entries[0].key.len(), 70_000);
+    assert_eq!(
+        coordinator
+            .committed_offset(&group("g"), partition)
+            .await
+            .unwrap(),
+        LogOffset(2)
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 

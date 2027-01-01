@@ -17,6 +17,7 @@ use tokio::sync::Mutex;
 pub const CONSUMER_JOURNAL_FILE: &str = "consumer-state.journal";
 pub const DEAD_LETTER_FILE: &str = "dead-letter.journal";
 const JOURNAL_VERSION: u8 = 1;
+const DLQ_VERSION: u8 = 2;
 const KIND_JOIN: u8 = 1;
 const KIND_DELIVER: u8 = 2;
 const KIND_ACK: u8 = 3;
@@ -161,6 +162,7 @@ pub enum CoordinatorError {
         visible: LogOffset,
     },
     DlqWriteFailed,
+    ReliableManagedGroup,
 }
 
 impl fmt::Display for CoordinatorError {
@@ -179,6 +181,9 @@ impl fmt::Display for CoordinatorError {
                 write!(f, "offset {attempted} beyond visible end {visible}")
             }
             Self::DlqWriteFailed => write!(f, "dead-letter write failed"),
+            Self::ReliableManagedGroup => {
+                write!(f, "consumer group is managed by reliable delivery")
+            }
         }
     }
 }
@@ -333,6 +338,7 @@ struct Inner {
     groups: HashMap<(GroupId, PartitionId), GroupState>,
     next_delivery_id: u64,
     ack_timeout_ms: u64,
+    broken: bool,
 }
 
 pub struct ConsumerCoordinator {
@@ -351,6 +357,8 @@ struct DlqStore {
     entries: Vec<DeadLetterEntry>,
     keys: HashSet<(String, u32, u64)>,
     fail_writes: bool,
+    bytes_len: u64,
+    broken: bool,
 }
 
 fn put_u16(out: &mut Vec<u8>, value: u16) {
@@ -365,20 +373,24 @@ fn put_u64(out: &mut Vec<u8>, value: u64) {
     out.extend_from_slice(&value.to_be_bytes());
 }
 
-fn encode_frame(kind: u8, payload: &[u8]) -> Vec<u8> {
+fn encode_frame_version(version: u8, kind: u8, payload: &[u8]) -> Vec<u8> {
     let after_len = 1 + 4 + 1 + payload.len();
     let mut crc_data = Vec::with_capacity(1 + 1 + payload.len());
-    crc_data.push(JOURNAL_VERSION);
+    crc_data.push(version);
     crc_data.push(kind);
     crc_data.extend_from_slice(payload);
     let crc = crc32(&crc_data);
     let mut out = Vec::with_capacity(4 + after_len);
     out.extend_from_slice(&(after_len as u32).to_be_bytes());
-    out.push(JOURNAL_VERSION);
+    out.push(version);
     out.extend_from_slice(&crc.to_be_bytes());
     out.push(kind);
     out.extend_from_slice(payload);
     out
+}
+
+fn encode_frame(kind: u8, payload: &[u8]) -> Vec<u8> {
+    encode_frame_version(JOURNAL_VERSION, kind, payload)
 }
 
 struct Cursor<'a> {
@@ -494,9 +506,14 @@ impl DlqStore {
             entries: Vec::new(),
             keys: HashSet::new(),
             fail_writes: false,
+            bytes_len: 0,
+            broken: false,
         };
         if !path.exists() {
-            File::create(&path).await?;
+            let created = File::create(&path).await?;
+            created.sync_all().await?;
+            drop(created);
+            sync_dir(root).await?;
             store.file = Some(
                 tokio::fs::OpenOptions::new()
                     .append(true)
@@ -523,7 +540,19 @@ impl DlqStore {
                     break;
                 }
             };
-            if entry_len < 6 || pos + total > bytes.len() {
+            if entry_len < 6 {
+                if pos + total >= bytes.len() {
+                    torn = Some(pos);
+                    break;
+                }
+                return Err(StorageError::Corruption {
+                    path: path.clone(),
+                    byte_offset: pos as u64,
+                    reason: "dead-letter journal corrupt",
+                }
+                .into());
+            }
+            if pos + total > bytes.len() {
                 torn = Some(pos);
                 break;
             }
@@ -534,7 +563,9 @@ impl DlqStore {
             crc_data.push(version);
             crc_data.push(bytes[pos + 9]);
             crc_data.extend_from_slice(&bytes[pos + 10..pos + total]);
-            if version != JOURNAL_VERSION || crc32(&crc_data) != stored_crc {
+            if (version != JOURNAL_VERSION && version != DLQ_VERSION)
+                || crc32(&crc_data) != stored_crc
+            {
                 if is_final {
                     torn = Some(pos);
                     break;
@@ -551,7 +582,7 @@ impl DlqStore {
                 path.clone(),
                 (pos + 10) as u64,
             );
-            let entry = parse_dlq_payload(&mut cursor)?;
+            let entry = parse_dlq_payload(&mut cursor, version)?;
             store.keys.insert((
                 entry.group.as_str().to_string(),
                 entry.partition.0,
@@ -567,8 +598,10 @@ impl DlqStore {
                 .await?;
             file.set_len(valid_end as u64).await?;
             file.sync_all().await?;
+            store.bytes_len = valid_end as u64;
+        } else {
+            store.bytes_len = file_len;
         }
-        let _ = file_len;
         store.file = Some(
             tokio::fs::OpenOptions::new()
                 .append(true)
@@ -592,10 +625,34 @@ impl DlqStore {
                 "injected dead-letter write failure",
             )));
         }
-        let bytes = encode_frame(1, &encode_dlq_payload(entry));
-        let file = self.file.as_mut().expect("dlq file open");
-        file.write_all(&bytes).await?;
-        file.sync_all().await?;
+        if self.broken {
+            return Err(StorageError::Io(io::Error::other(
+                "dead-letter journal requires recovery",
+            )));
+        }
+        let bytes = encode_frame_version(DLQ_VERSION, 1, &encode_dlq_payload(entry));
+        let start_len = self.bytes_len;
+        let append_result = {
+            let file = self.file.as_mut().expect("dlq file open");
+            match file.write_all(&bytes).await {
+                Ok(()) => file.sync_all().await,
+                Err(error) => Err(error),
+            }
+        };
+        if let Err(error) = append_result {
+            let repair = match self.file.as_mut() {
+                Some(file) => match file.set_len(start_len).await {
+                    Ok(()) => file.sync_all().await,
+                    Err(repair_error) => Err(repair_error),
+                },
+                None => Err(io::Error::other("dead-letter file closed")),
+            };
+            if repair.is_err() {
+                self.broken = true;
+            }
+            return Err(StorageError::Io(error));
+        }
+        self.bytes_len += bytes.len() as u64;
         self.keys.insert(key);
         self.entries.push(entry.clone());
         Ok(true)
@@ -610,7 +667,7 @@ fn encode_dlq_payload(entry: &DeadLetterEntry) -> Vec<u8> {
     put_u32(&mut out, entry.attempt);
     put_u64(&mut out, entry.timestamp_ms);
     put_u16(&mut out, entry.group.as_str().len() as u16);
-    put_u16(&mut out, entry.key.len() as u16);
+    put_u32(&mut out, entry.key.len() as u32);
     put_u32(&mut out, entry.value.len() as u32);
     put_u16(&mut out, entry.reason.len() as u16);
     out.extend_from_slice(entry.group.as_str().as_bytes());
@@ -620,14 +677,21 @@ fn encode_dlq_payload(entry: &DeadLetterEntry) -> Vec<u8> {
     out
 }
 
-fn parse_dlq_payload(cursor: &mut Cursor<'_>) -> Result<DeadLetterEntry, CoordinatorError> {
+fn parse_dlq_payload(
+    cursor: &mut Cursor<'_>,
+    version: u8,
+) -> Result<DeadLetterEntry, CoordinatorError> {
     let partition = PartitionId(cursor.u32()?);
     let offset = LogOffset(cursor.u64()?);
     let producer_sequence = cursor.u64()?;
     let attempt = cursor.u32()?;
     let timestamp_ms = cursor.u64()?;
     let group_len = cursor.u16()? as usize;
-    let key_len = cursor.u16()? as usize;
+    let key_len = if version == DLQ_VERSION {
+        cursor.u32()? as usize
+    } else {
+        cursor.u16()? as usize
+    };
     let value_len = cursor.u32()? as usize;
     let reason_len = cursor.u16()? as usize;
     let group_bytes = cursor.take(group_len)?.to_vec();
@@ -779,6 +843,7 @@ fn apply_journal_entry(
             if offset > state.committed {
                 state.committed = offset;
             }
+            state.advance_committed();
             state.prune_below_committed();
         }
         KIND_SNAPSHOT => {
@@ -853,9 +918,13 @@ impl ConsumerCoordinator {
             groups: HashMap::new(),
             next_delivery_id: 1,
             ack_timeout_ms: config.ack_timeout_ms,
+            broken: false,
         };
         if !journal_path.exists() {
-            File::create(&journal_path).await?;
+            let created = File::create(&journal_path).await?;
+            created.sync_all().await?;
+            drop(created);
+            sync_dir(root).await?;
         } else {
             let bytes = tokio::fs::read(&journal_path).await?;
             let mut pos = 0usize;
@@ -874,7 +943,19 @@ impl ConsumerCoordinator {
                         break;
                     }
                 };
-                if entry_len < 6 || pos + total > bytes.len() {
+                if entry_len < 6 {
+                    if pos + total >= bytes.len() {
+                        torn = Some(pos);
+                        break;
+                    }
+                    return Err(StorageError::Corruption {
+                        path: journal_path.clone(),
+                        byte_offset: pos as u64,
+                        reason: "consumer journal corrupt",
+                    }
+                    .into());
+                }
+                if pos + total > bytes.len() {
                     torn = Some(pos);
                     break;
                 }
@@ -946,6 +1027,7 @@ impl ConsumerCoordinator {
             if let Some(state) = inner.groups.get_mut(&(group.clone(), *partition)) {
                 if legacy > state.committed {
                     state.committed = legacy;
+                    state.advance_committed();
                     state.prune_below_committed();
                 }
             }
@@ -1025,13 +1107,36 @@ impl ConsumerCoordinator {
         if entries.is_empty() {
             return Ok(());
         }
+        if inner.broken {
+            return Err(
+                StorageError::Io(io::Error::other("consumer journal requires recovery")).into(),
+            );
+        }
         let mut buf = Vec::new();
         for entry in entries {
             buf.extend_from_slice(entry);
         }
-        let file = inner.file.as_mut().expect("consumer journal open");
-        file.write_all(&buf).await?;
-        file.sync_all().await?;
+        let start_len = inner.bytes_len;
+        let append_result = {
+            let file = inner.file.as_mut().expect("consumer journal open");
+            match file.write_all(&buf).await {
+                Ok(()) => file.sync_all().await,
+                Err(error) => Err(error),
+            }
+        };
+        if let Err(error) = append_result {
+            let repair = match inner.file.as_mut() {
+                Some(file) => match file.set_len(start_len).await {
+                    Ok(()) => file.sync_all().await,
+                    Err(repair_error) => Err(repair_error),
+                },
+                None => Err(io::Error::other("consumer journal closed")),
+            };
+            if repair.is_err() {
+                inner.broken = true;
+            }
+            return Err(StorageError::Io(error).into());
+        }
         inner.bytes_len += buf.len() as u64;
         Ok(())
     }
@@ -1079,6 +1184,39 @@ impl ConsumerCoordinator {
             }
             .into()),
         }
+    }
+
+    async fn read_many_at(
+        &self,
+        partition: PartitionId,
+        offsets: &[LogOffset],
+    ) -> Result<Vec<StoredRecord>, CoordinatorError> {
+        if offsets.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut reader =
+            LogReader::open(&self.root, partition, self.segment_config, offsets[0]).await?;
+        let mut out = Vec::with_capacity(offsets.len());
+        let mut index = 0usize;
+        while index < offsets.len() {
+            match reader.next_record().await? {
+                Some(record) => {
+                    if record.offset == offsets[index] {
+                        out.push(record);
+                        index += 1;
+                    }
+                }
+                None => {
+                    return Err(StorageError::Corruption {
+                        path: self.root.clone(),
+                        byte_offset: offsets[index].0,
+                        reason: "pending offset not found in log",
+                    }
+                    .into());
+                }
+            }
+        }
+        Ok(out)
     }
 
     fn revoke_in_flight(&self, state: &mut GroupState, now_ms: u64) {
@@ -1227,6 +1365,18 @@ impl ConsumerCoordinator {
         generation: u64,
         max_records: u32,
     ) -> Result<Vec<DeliveredRecord>, CoordinatorError> {
+        self.fetch_bounded(group, partition, generation, max_records, usize::MAX)
+            .await
+    }
+
+    pub async fn fetch_bounded(
+        &self,
+        group: &GroupId,
+        partition: PartitionId,
+        generation: u64,
+        max_records: u32,
+        max_response_bytes: usize,
+    ) -> Result<Vec<DeliveredRecord>, CoordinatorError> {
         let mut inner = self.inner.lock().await;
         self.ensure_group(&mut inner, group, partition).await?;
         self.check_session(&inner, group, partition, generation)?;
@@ -1250,24 +1400,54 @@ impl ConsumerCoordinator {
         }
         let visible_end = self.visibility.visible_end(partition);
         let mut candidates: Vec<(LogOffset, StoredRecord, u32)> = Vec::new();
+        let mut used_bytes: usize = 0;
         {
-            let state = inner
-                .groups
-                .get(&(group.clone(), partition))
-                .expect("group ensured");
-            for (offset, pending) in &state.pending {
+            let retry_due: Vec<(LogOffset, u32)> = {
+                let state = inner
+                    .groups
+                    .get(&(group.clone(), partition))
+                    .expect("group ensured");
+                state
+                    .pending
+                    .iter()
+                    .filter(|(offset, pending)| {
+                        matches!(pending.state, PendingState::Retry { not_before_ms } if not_before_ms <= now_ms)
+                            && **offset >= committed.0
+                            && pending.attempt < self.config.max_attempts
+                    })
+                    .map(|(offset, pending)| (LogOffset(*offset), pending.attempt))
+                    .collect()
+            };
+            let retry_offsets: Vec<LogOffset> =
+                retry_due.iter().map(|(offset, _)| *offset).collect();
+            let retry_records = self.read_many_at(partition, &retry_offsets).await?;
+            for ((offset, attempt), record) in retry_due.into_iter().zip(retry_records) {
                 if candidates.len() >= capacity {
                     break;
                 }
-                if let PendingState::Retry { not_before_ms } = pending.state {
-                    if not_before_ms <= now_ms
-                        && *offset >= committed.0
-                        && pending.attempt < self.config.max_attempts
-                    {
-                        let record = self.read_at(partition, LogOffset(*offset)).await?;
-                        candidates.push((LogOffset(*offset), record, pending.attempt));
+                let size = encoded_reliable_size(&record);
+                if !record_fits_reliable_frame(&record, max_response_bytes) {
+                    if candidates.is_empty() {
+                        self.deadletter_locked(
+                            &mut inner,
+                            group,
+                            partition,
+                            generation,
+                            0,
+                            offset,
+                            attempt,
+                            "record exceeds reliable fetch frame budget",
+                        )
+                        .await?;
+                        continue;
                     }
+                    break;
                 }
+                if used_bytes + size > max_response_bytes {
+                    break;
+                }
+                used_bytes += size;
+                candidates.push((offset, record, attempt));
             }
         }
         if candidates.len() < capacity && next_offset < visible_end {
@@ -1285,6 +1465,28 @@ impl ConsumerCoordinator {
                         if already_pending {
                             continue;
                         }
+                        let size = encoded_reliable_size(&record);
+                        if !record_fits_reliable_frame(&record, max_response_bytes) {
+                            if candidates.is_empty() {
+                                self.deadletter_locked(
+                                    &mut inner,
+                                    group,
+                                    partition,
+                                    generation,
+                                    0,
+                                    offset,
+                                    0,
+                                    "record exceeds reliable fetch frame budget",
+                                )
+                                .await?;
+                                continue;
+                            }
+                            break;
+                        }
+                        if used_bytes + size > max_response_bytes {
+                            break;
+                        }
+                        used_bytes += size;
                         candidates.push((offset, record, 0));
                     }
                     None => break,
@@ -1668,6 +1870,10 @@ impl ConsumerCoordinator {
                 state.resolved.insert(offset.0);
             }
             let advanced = state.advance_committed();
+            let next = offset.inc();
+            if next > state.next_offset {
+                state.next_offset = next;
+            }
             (state.committed, advanced, was_in_flight)
         };
         if was_in_flight {
@@ -1802,11 +2008,16 @@ impl ConsumerCoordinator {
     ) -> Result<LogOffset, CoordinatorError> {
         let mut inner = self.inner.lock().await;
         self.ensure_group(&mut inner, group, partition).await?;
-        let committed_before = inner
-            .groups
-            .get(&(group.clone(), partition))
-            .expect("group ensured")
-            .committed;
+        let (committed_before, generation) = {
+            let state = inner
+                .groups
+                .get(&(group.clone(), partition))
+                .expect("group ensured");
+            (state.committed, state.generation)
+        };
+        if generation > 0 {
+            return Err(CoordinatorError::ReliableManagedGroup);
+        }
         if offset < committed_before {
             return Err(CoordinatorError::OffsetRegression {
                 committed: committed_before,
@@ -1842,17 +2053,27 @@ impl ConsumerCoordinator {
                 })
                 .count();
             state.committed = offset;
+            state.advance_committed();
             state.prune_below_committed();
             if let Some(metrics) = &self.metrics {
                 let _ =
                     counter_sub_saturating(&metrics.consumer_in_flight, in_flight_removed as u64);
             }
-            offset.0.saturating_sub(committed_before.0)
+            let final_committed = state.committed;
+            offset
+                .0
+                .saturating_sub(committed_before.0)
+                .max(final_committed.0.saturating_sub(committed_before.0))
         };
-        self.mirror_committed(group, partition, offset, advanced)
+        let final_committed = inner
+            .groups
+            .get(&(group.clone(), partition))
+            .expect("group ensured")
+            .committed;
+        self.mirror_committed(group, partition, final_committed, advanced)
             .await;
         self.maybe_compact(&mut inner).await;
-        Ok(offset)
+        Ok(final_committed)
     }
 
     async fn maybe_compact(&self, inner: &mut Inner) {
@@ -1921,18 +2142,26 @@ impl ConsumerCoordinator {
             file.write_all(&buf).await?;
             file.sync_all().await?;
         }
+        let new_file = tokio::fs::OpenOptions::new()
+            .append(true)
+            .open(&tmp_path)
+            .await?;
         tokio::fs::rename(&tmp_path, &inner.path).await?;
+        inner.file = Some(new_file);
+        inner.bytes_len = buf.len() as u64;
         sync_dir(&self.root).await?;
-        let total = buf.len() as u64;
-        inner.file = Some(
-            tokio::fs::OpenOptions::new()
-                .append(true)
-                .open(&inner.path)
-                .await?,
-        );
-        inner.bytes_len = total;
         Ok(())
     }
+}
+
+fn encoded_reliable_size(record: &StoredRecord) -> usize {
+    34usize
+        .saturating_add(record.key.len())
+        .saturating_add(record.value.len())
+}
+
+fn record_fits_reliable_frame(record: &StoredRecord, max_response_bytes: usize) -> bool {
+    record.key.len() <= u16::MAX as usize && encoded_reliable_size(record) <= max_response_bytes
 }
 
 fn counter_sub_saturating(counter: &AtomicU64, amount: u64) -> u64 {
