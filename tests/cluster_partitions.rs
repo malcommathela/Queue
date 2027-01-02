@@ -260,6 +260,54 @@ async fn ack_boundary_kill_after_ack_and_retry_dedup() {
     h.cleanup();
 }
 
+/// Failover continuation: producer seqs committed on the old leader are
+/// unknown to the new leader's ingress dedup cursor (it seeded at its own
+/// startup, before Raft-applying them as follower). The next seq must
+/// still commit via the state machine, not sit at ACK_OUT_OF_ORDER.
+#[tokio::test]
+async fn failover_next_seq_commits_despite_stale_ingress_cursor() {
+    let (mut h, _ingress, _egress) = Harness::start_proxied(3).await;
+    let leader = find_leader(&h, 0).await.expect("leader");
+    let laddr = h.brokers[leader].client_addr.clone();
+    for s in 0..3u64 {
+        assert_eq!(
+            produce(&laddr, 31, s, b"k", format!("v{s}").as_bytes()).await,
+            Some(ACK_COMMITTED)
+        );
+    }
+    h.brokers[leader].kill();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut naddr: Option<String> = None;
+    while Instant::now() < deadline {
+        for i in 0..3 {
+            if i == leader {
+                continue;
+            }
+            let a = h.brokers[i].client_addr.clone();
+            if produce(&a, 31, 3, b"k", b"v3").await == Some(ACK_COMMITTED) {
+                naddr = Some(a);
+                break;
+            }
+        }
+        if naddr.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    let naddr = naddr.expect("next seq must commit on new leader");
+    assert_eq!(
+        produce(&naddr, 31, 3, b"k", b"v3").await,
+        Some(ACK_DUPLICATE)
+    );
+    assert_eq!(
+        produce(&naddr, 31, 1, b"k", b"v1").await,
+        Some(ACK_DUPLICATE)
+    );
+    h.shutdown_all();
+    h.cleanup();
+}
+
 /// Drop (not hold) RPC frames for one follower: majority still commits
 /// (2/3 reachable), dropped follower catches up after heal via replay
 /// of missing entries (OpenRaft re-replication, not proxy replay).

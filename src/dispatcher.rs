@@ -836,7 +836,7 @@ pub fn spawn_dispatcher_v2_supervised(
                             }
                             continue;
                         }
-                        DedupVerdict::OutOfOrder { .. } => {
+                        DedupVerdict::OutOfOrder { .. } if config.replication.is_none() => {
                             if let Some(resp) = message.resp {
                                 let _ = resp.send(IngressAck {
                                     global_sequence: u64::MAX,
@@ -848,7 +848,7 @@ pub fn spawn_dispatcher_v2_supervised(
                             }
                             continue;
                         }
-                        DedupVerdict::Accept => {}
+                        DedupVerdict::Accept | DedupVerdict::OutOfOrder { .. } => {}
                     }
                 }
                 let lane = lane_for_key(&message.key, lane_txs.len());
