@@ -8,6 +8,7 @@ const BATCHES: u64 = 200;
 
 fn ev(seq: u64, gen: u64, c: Completion) -> qune::reorder::CompletionEvent {
     qune::reorder::CompletionEvent {
+        payload: None,
         sequence: seq,
         generation: gen,
         completion: c,

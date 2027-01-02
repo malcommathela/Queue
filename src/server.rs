@@ -4,12 +4,12 @@ use crate::consumer_coordinator::{ConsumerCoordinator, CoordinatorError, MemberI
 use crate::frame::{read_frame, FrameError, FrameLimits, RawMessage};
 use crate::metrics::Metrics;
 use crate::netproto::{
-    encode_delivery_response, encode_group_response, encode_join_ack, encode_produce_ack,
-    parse_commit, parse_delivery_ack, parse_delivery_nack, parse_fetch, parse_heartbeat,
-    parse_join_group, parse_join_group_v2, parse_produce, parse_reliable_fetch, read_v2_frame,
-    ProduceAck, ACK_ERROR, DELIVERY_DEAD_LETTERED, DELIVERY_DUPLICATE, DELIVERY_ERROR,
-    DELIVERY_INVALID, DELIVERY_OFFSET_EXPIRED, DELIVERY_OK, DELIVERY_STALE_SESSION, MAX_V2_BODY,
-    OP_COMMIT_OFFSET, OP_DELIVERY_ACK, OP_DELIVERY_ACK_RESPONSE, OP_DELIVERY_NACK,
+    encode_delivery_response, encode_group_response, encode_group_response_v2, encode_join_ack,
+    encode_produce_ack, parse_commit, parse_delivery_ack, parse_delivery_nack, parse_fetch,
+    parse_heartbeat, parse_join_group, parse_join_group_v2, parse_produce, parse_reliable_fetch,
+    read_v2_frame, ProduceAck, ACK_ERROR, DELIVERY_DEAD_LETTERED, DELIVERY_DUPLICATE,
+    DELIVERY_ERROR, DELIVERY_INVALID, DELIVERY_OFFSET_EXPIRED, DELIVERY_OK, DELIVERY_STALE_SESSION,
+    MAX_V2_BODY, OP_COMMIT_OFFSET, OP_DELIVERY_ACK, OP_DELIVERY_ACK_RESPONSE, OP_DELIVERY_NACK,
     OP_DELIVERY_NACK_RESPONSE, OP_FETCH, OP_HEARTBEAT, OP_HEARTBEAT_RESPONSE, OP_JOIN_GROUP,
     OP_JOIN_GROUP_V2, OP_JOIN_GROUP_V2_RESPONSE, OP_LEAVE_GROUP, OP_LEAVE_GROUP_RESPONSE,
     OP_PRODUCE, OP_RELIABLE_FETCH, OP_RELIABLE_FETCH_RESPONSE,
@@ -60,6 +60,14 @@ pub struct V2Broker {
     /// durability is uncertain. `None` = always admit (tests/legacy).
     pub health: Option<Arc<crate::dispatcher::PipelineHealth>>,
     pub coordinator: Option<Arc<ConsumerCoordinator>>,
+    pub cluster: Option<Arc<crate::cluster::ClusterNode>>,
+}
+
+pub async fn broker_coordinator(broker: &V2Broker) -> Option<Arc<ConsumerCoordinator>> {
+    if let Some(cluster) = &broker.cluster {
+        return cluster.coordinator().await;
+    }
+    broker.coordinator.clone()
 }
 
 pub async fn handle_connection<R>(
@@ -189,10 +197,10 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWriteExt + Unpin,
 {
-    let coordinator = config
-        .v2
-        .as_ref()
-        .and_then(|broker| broker.coordinator.clone());
+    let coordinator = match config.v2.as_ref() {
+        Some(broker) => broker_coordinator(broker).await,
+        None => None,
+    };
     let mut sessions: Vec<(GroupId, PartitionId, u64)> = Vec::new();
     let mut group_sessions: Vec<(GroupId, MemberId, u64)> = Vec::new();
     let result = handle_v2_connection_inner(
@@ -477,7 +485,7 @@ async fn handle_join_group(
         Ok(group) => group,
         Err(_) => return encode_join_ack(partition_id, 0, 0, DELIVERY_ERROR),
     };
-    let Some(coordinator) = &broker.coordinator else {
+    let Some(coordinator) = &broker_coordinator(broker).await else {
         return encode_join_ack(partition_id, 0, 0, DELIVERY_ERROR);
     };
     match coordinator.join(&group, partition).await {
@@ -515,7 +523,8 @@ async fn handle_join_group_v2(
     else {
         return encode_group_response(OP_JOIN_GROUP_V2_RESPONSE, 0, &[], DELIVERY_ERROR);
     };
-    let Some(coordinator) = &broker.coordinator else {
+    let coordinator_owned = broker_coordinator(broker).await;
+    let Some(coordinator) = &coordinator_owned else {
         return encode_group_response(OP_JOIN_GROUP_V2_RESPONSE, 0, &[], DELIVERY_ERROR);
     };
     let partitions: Vec<PartitionId> = (0..partition_count).map(PartitionId).collect();
@@ -524,12 +533,12 @@ async fn handle_join_group_v2(
         .await
     {
         Ok(outcome) => {
-            let owned: Vec<u32> = outcome.owned.iter().map(|(p, _)| p.0).collect();
+            let owned: Vec<(u32, u64)> = outcome.owned.iter().map(|(p, g)| (p.0, *g)).collect();
             for (partition, generation) in &outcome.owned {
                 sessions.push((group.clone(), *partition, *generation));
             }
             group_sessions.push((group, member_id, outcome.epoch));
-            encode_group_response(
+            encode_group_response_v2(
                 OP_JOIN_GROUP_V2_RESPONSE,
                 outcome.epoch,
                 &owned,
@@ -560,16 +569,17 @@ async fn handle_heartbeat(
     else {
         return encode_group_response(OP_HEARTBEAT_RESPONSE, 0, &[], DELIVERY_ERROR);
     };
-    let Some(coordinator) = &broker.coordinator else {
+    let coordinator_owned = broker_coordinator(broker).await;
+    let Some(coordinator) = &coordinator_owned else {
         return encode_group_response(OP_HEARTBEAT_RESPONSE, 0, &[], DELIVERY_ERROR);
     };
     match coordinator.heartbeat(&group, &member_id, epoch).await {
         Ok(outcome) => {
-            let owned: Vec<u32> = outcome.owned.iter().map(|(p, _)| p.0).collect();
+            let owned: Vec<(u32, u64)> = outcome.owned.iter().map(|(p, g)| (p.0, *g)).collect();
             for (partition, generation) in &outcome.owned {
                 sessions.push((group.clone(), *partition, *generation));
             }
-            encode_group_response(OP_HEARTBEAT_RESPONSE, outcome.epoch, &owned, DELIVERY_OK)
+            encode_group_response_v2(OP_HEARTBEAT_RESPONSE, outcome.epoch, &owned, DELIVERY_OK)
         }
         Err(error) => {
             let status = delivery_status(&error);
@@ -591,7 +601,8 @@ async fn handle_leave_group(broker: &V2Broker, body: &[u8]) -> Vec<u8> {
     else {
         return encode_group_response(OP_LEAVE_GROUP_RESPONSE, 0, &[], DELIVERY_ERROR);
     };
-    let Some(coordinator) = &broker.coordinator else {
+    let coordinator_owned = broker_coordinator(broker).await;
+    let Some(coordinator) = &coordinator_owned else {
         return encode_group_response(OP_LEAVE_GROUP_RESPONSE, 0, &[], DELIVERY_ERROR);
     };
     match coordinator.leave_group(&group, &member_id, epoch).await {
@@ -647,7 +658,8 @@ async fn handle_reliable_fetch(broker: &V2Broker, body: &[u8]) -> Vec<u8> {
         Ok(group) => group,
         Err(_) => return encode_response(partition_id, generation, DELIVERY_ERROR, &[]),
     };
-    let Some(coordinator) = &broker.coordinator else {
+    let coordinator_owned = broker_coordinator(broker).await;
+    let Some(coordinator) = &coordinator_owned else {
         return encode_response(partition_id, generation, DELIVERY_ERROR, &[]);
     };
     match coordinator
@@ -719,7 +731,8 @@ async fn handle_delivery_ack(broker: &V2Broker, body: &[u8], nack: bool) -> Vec<
         Ok(group) => group,
         Err(_) => return encode_delivery_response(opcode, partition_id, 0, DELIVERY_ERROR),
     };
-    let Some(coordinator) = &broker.coordinator else {
+    let coordinator_owned = broker_coordinator(broker).await;
+    let Some(coordinator) = &coordinator_owned else {
         return encode_delivery_response(opcode, partition_id, 0, DELIVERY_ERROR);
     };
     let result = if nack {
@@ -812,7 +825,7 @@ async fn handle_v2_produce(
     // work — its durability is uncertain. Refuse with an error ack rather
     // than queueing into a dead pipeline or (worse) acking success.
     if let Some(health) = &broker.health {
-        if health.is_failed() {
+        if health.is_failed() || (health.has_health_gate() && !health.is_ready()) {
             tracing::warn!("produce refused: pipeline unhealthy");
             return Some(ProduceAck {
                 producer_id,
@@ -874,7 +887,7 @@ async fn handle_v2_fetch(broker: &V2Broker, body: &[u8]) -> Result<Vec<u8>, Stri
                 .as_deref()
                 .ok_or("group required for committed fetch")?;
             let group_id = GroupId::new(group_name).map_err(|e| e.to_string())?;
-            match &broker.coordinator {
+            match &broker_coordinator(broker).await {
                 Some(coordinator) => coordinator
                     .committed_offset(&group_id, partition)
                     .await
@@ -961,7 +974,7 @@ async fn handle_v2_commit(broker: &V2Broker, body: &[u8]) -> Result<Vec<u8>, Str
         out.push(status);
         out
     };
-    if let Some(coordinator) = &broker.coordinator {
+    if let Some(coordinator) = &broker_coordinator(broker).await {
         return match coordinator
             .commit_through(&group_id, partition, committed, visible_end)
             .await

@@ -39,6 +39,7 @@ fn event(sequence: u64) -> CompletionEvent {
             visible_end: qune::storage::LogOffset(sequence + 1),
         },
         producer: None,
+        payload: None,
         resp: None,
     }
 }
@@ -184,6 +185,7 @@ async fn injected_storage_failure_marks_unhealthy_and_no_success_ack() {
     let metrics = Arc::new(Metrics::new());
     let (ingress_tx, ingress_rx) = mpsc::channel::<IngressMessage>(4);
     let config = DispatcherConfig {
+        replication: None,
         storage_root: blocker,
         lane_count: 1,
         lane_capacity: 4,
@@ -239,6 +241,7 @@ async fn healthy_pipeline_does_not_mark_failed() {
     let health = Arc::new(PipelineHealth::new());
     let (ingress_tx, ingress_rx) = mpsc::channel::<IngressMessage>(8);
     let config = DispatcherConfig {
+        replication: None,
         storage_root: root.clone(),
         lane_count: 1,
         lane_capacity: 4,

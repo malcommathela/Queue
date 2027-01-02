@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 
 fn ev(seq: u64, gen: u64, c: Completion) -> qune::reorder::CompletionEvent {
     qune::reorder::CompletionEvent {
+        payload: None,
         sequence: seq,
         generation: gen,
         completion: c,

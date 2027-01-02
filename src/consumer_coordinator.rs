@@ -30,6 +30,10 @@ const KIND_SNAPSHOT: u8 = 10;
 const KIND_META: u8 = 11;
 const KIND_GROUP_JOIN: u8 = 12;
 const KIND_GROUP_LEAVE: u8 = 13;
+/// Session release (disconnect / rejoin fence). Durable in cluster
+/// mode: appended+replicated before the local inactive transition,
+/// so a follower replaying the journal fences the session too.
+const KIND_RELEASE: u8 = 14;
 const MAX_REASON_BYTES: usize = 255;
 
 pub trait Clock: Send + Sync {
@@ -423,6 +427,22 @@ struct Inner {
     ack_timeout_ms: u64,
     broken: bool,
     journal_fail: bool,
+    hook: Option<Arc<dyn ReplicationHook>>,
+}
+
+#[derive(Clone, Debug)]
+pub enum ReplicatedFrame {
+    Consumer(Vec<u8>),
+    Dlq(Vec<u8>),
+}
+
+pub trait ReplicationHook: Send + Sync {
+    fn replicate<'a>(
+        &'a self,
+        frame: ReplicatedFrame,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), CoordinatorError>> + Send + 'a>,
+    >;
 }
 
 pub struct ConsumerCoordinator {
@@ -741,6 +761,24 @@ impl DlqStore {
         self.entries.push(entry.clone());
         Ok(true)
     }
+
+    fn record_replicated(&mut self, entry: &DeadLetterEntry) -> bool {
+        let key = (
+            entry.group.as_str().to_string(),
+            entry.partition.0,
+            entry.offset.0,
+        );
+        if self.keys.contains(&key) {
+            return false;
+        }
+        self.keys.insert(key);
+        self.entries.push(entry.clone());
+        true
+    }
+}
+
+pub(crate) fn encode_dlq_frame(entry: &DeadLetterEntry) -> Vec<u8> {
+    encode_frame_version(DLQ_VERSION, 1, &encode_dlq_payload(entry))
 }
 
 fn encode_dlq_payload(entry: &DeadLetterEntry) -> Vec<u8> {
@@ -955,6 +993,16 @@ fn apply_journal_entry(
                 owned: BTreeSet::new(),
             });
         }
+        KIND_RELEASE => {
+            let partition = PartitionId(cursor.u32()?);
+            let generation = cursor.u64()?;
+            let group = cursor.group()?;
+            cursor.finish()?;
+            let state = inner.groups.entry((group, partition)).or_default();
+            if state.generation == generation {
+                state.session_active = false;
+            }
+        }
         KIND_GROUP_LEAVE => {
             let epoch = cursor.u64()?;
             let group = cursor.group()?;
@@ -1061,6 +1109,7 @@ impl ConsumerCoordinator {
             ack_timeout_ms: config.ack_timeout_ms,
             broken: false,
             journal_fail: false,
+            hook: None,
         };
         if !journal_path.exists() {
             let created = File::create(&journal_path).await?;
@@ -1293,6 +1342,17 @@ impl ConsumerCoordinator {
             return Err(
                 StorageError::Io(io::Error::other("consumer journal requires recovery")).into(),
             );
+        }
+        if let Some(hook) = inner.hook.clone() {
+            // One Raft entry per batch: all-or-nothing across followers.
+            let mut frame = Vec::new();
+            for entry in entries {
+                frame.extend_from_slice(entry);
+            }
+            hook.replicate(ReplicatedFrame::Consumer(frame.clone()))
+                .await?;
+            inner.bytes_len += frame.len() as u64;
+            return Ok(());
         }
         let mut buf = Vec::new();
         for entry in entries {
@@ -1565,11 +1625,44 @@ impl ConsumerCoordinator {
                 changes.push((*partition, owner.clone()));
             }
         }
-        let mut generations = Vec::new();
+        let mut generations: Vec<(PartitionId, u64)> = Vec::new();
+        let mut fenced: std::collections::BTreeSet<PartitionId> = std::collections::BTreeSet::new();
         for (partition, owner) in changes {
             let active = owner.is_some();
             let generation = self
                 .fence_partition(inner, group, partition, owner, active)
+                .await?;
+            generations.push((partition, generation));
+            fenced.insert(partition);
+        }
+        // Cluster failover rejoin: membership/ownership replayed from
+        // the replicated journal, but open() starts every session
+        // inactive. If the assignment is unchanged, `changes` above
+        // is empty and no fence runs — yet check_session() requires
+        // session_active, so fetch/ack would fail forever. Treat an
+        // owned-but-inactive partition as a change: fence_partition
+        // bumps the generation, appends+replicates KIND_JOIN, and
+        // sets session_active=true (fencing the prior leader's
+        // in-flight deliveries, which is exactly the desired
+        // at-least-once redelivery). Previously this block only ran
+        // when the OWNER changed.
+        let mut reactivate: Vec<(PartitionId, Option<String>)> = Vec::new();
+        for (partition, owner) in &desired {
+            if owner.is_some() {
+                if let Some(state) = inner.groups.get(&(group.clone(), *partition)) {
+                    if !state.session_active {
+                        reactivate.push((*partition, owner.clone()));
+                    }
+                }
+            }
+        }
+        let already = |p: &PartitionId| fenced.contains(p);
+        for (partition, owner) in reactivate {
+            if already(&partition) {
+                continue;
+            }
+            let generation = self
+                .fence_partition(inner, group, partition, owner, true)
                 .await?;
             generations.push((partition, generation));
         }
@@ -1792,6 +1885,24 @@ impl ConsumerCoordinator {
     ) -> Result<(), CoordinatorError> {
         let mut inner = self.inner.lock().await;
         let now_ms = self.now_ms();
+        let applies = inner
+            .groups
+            .get(&(group.clone(), partition))
+            .is_some_and(|state| state.session_active && state.generation == generation);
+        if !applies {
+            return Ok(());
+        }
+        // Persist (and replicate, when a hook is attached) BEFORE the
+        // local mutation, so a disconnect release can never be known
+        // only to this node: on failover replay the KIND_RELEASE frame
+        // fences the session deterministically. Mirrors fence_partition.
+        let mut payload = Vec::new();
+        put_u32(&mut payload, partition.0);
+        put_u64(&mut payload, generation);
+        put_u16(&mut payload, group.as_str().len() as u16);
+        payload.extend_from_slice(group.as_str().as_bytes());
+        self.append_entry(&mut inner, encode_frame(KIND_RELEASE, &payload))
+            .await?;
         if let Some(state) = inner.groups.get_mut(&(group.clone(), partition)) {
             if state.session_active && state.generation == generation {
                 self.revoke_in_flight(state, now_ms);
@@ -1799,6 +1910,17 @@ impl ConsumerCoordinator {
             }
         }
         Ok(())
+    }
+
+    pub async fn retention_pins(&self) -> Vec<(PartitionId, LogOffset)> {
+        let inner = self.inner.lock().await;
+        let mut pins: Vec<(PartitionId, LogOffset)> = inner
+            .groups
+            .iter()
+            .map(|((_, partition), state)| (*partition, state.committed))
+            .collect();
+        pins.sort();
+        pins
     }
 
     pub async fn committed_offset(
@@ -1880,6 +2002,11 @@ impl ConsumerCoordinator {
     pub async fn set_journal_failure(&self, fail: bool) {
         let mut inner = self.inner.lock().await;
         inner.journal_fail = fail;
+    }
+
+    pub async fn set_replication_hook(&self, hook: Option<Arc<dyn ReplicationHook>>) {
+        let mut inner = self.inner.lock().await;
+        inner.hook = hook;
     }
 
     pub async fn set_dlq_write_failure(&self, fail: bool) {
@@ -2383,7 +2510,18 @@ impl ConsumerCoordinator {
             value: record.value.clone(),
             reason: truncate_reason(reason),
         };
-        let inserted = {
+        let inserted = if let Some(hook) = inner.hook.clone() {
+            let frame = encode_dlq_frame(&entry);
+            if let Err(error) = hook.replicate(ReplicatedFrame::Dlq(frame)).await {
+                if let Some(metrics) = &self.metrics {
+                    metrics.inc(&metrics.consumer_dlq_failures);
+                }
+                tracing::warn!(error = %error, group = %group, partition = %partition, offset = %offset, "dead-letter replication failed");
+                return Err(CoordinatorError::DlqWriteFailed);
+            }
+            let mut dlq = self.dlq.lock().await;
+            dlq.record_replicated(&entry)
+        } else {
             let mut dlq = self.dlq.lock().await;
             match dlq.append(&entry).await {
                 Ok(inserted) => inserted,
@@ -2410,6 +2548,11 @@ impl ConsumerCoordinator {
         put_u64(&mut payload, timestamp_ms);
         put_u16(&mut payload, group.as_str().len() as u16);
         payload.extend_from_slice(group.as_str().as_bytes());
+        // DLQ entry is already replicated above (or written locally);
+        // the resolution frame must replicate AFTER it so no follower
+        // can resolve an offset whose dead-letter it lacks. If this
+        // fails, the DLQ entry is orphaned-but-present (safe: at-least-once
+        // redelivery resolves it consistently on replay).
         self.append_entry(inner, encode_frame(KIND_DEAD, &payload))
             .await?;
         if inserted {
@@ -2639,6 +2782,9 @@ impl ConsumerCoordinator {
     }
 
     async fn maybe_compact(&self, inner: &mut Inner) {
+        if inner.hook.is_some() {
+            return;
+        }
         if self.config.journal_compact_bytes == 0
             || inner.bytes_len <= self.config.journal_compact_bytes
         {

@@ -1,4 +1,5 @@
 pub mod batching;
+pub mod cluster;
 pub mod commit;
 pub mod consumer;
 pub mod consumer_coordinator;
@@ -7,6 +8,7 @@ pub mod frame;
 pub mod metrics;
 pub mod netproto;
 pub mod reorder;
+pub mod replication;
 pub mod retention;
 pub mod server;
 pub mod storage;

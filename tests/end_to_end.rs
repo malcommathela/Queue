@@ -106,6 +106,7 @@ impl Broker {
         );
         let server_config = ServerConfig {
             v2: Some(V2Broker {
+                cluster: None,
                 ingress_tx,
                 storage_root: root.clone(),
                 segment_config,
@@ -349,6 +350,7 @@ impl Client {
 async fn e2e_produce_fetch_commit_and_restart() {
     let root = temp_root("basic");
     let config = DispatcherConfig {
+        replication: None,
         storage_root: root.clone(),
         lane_count: 2,
         lane_capacity: 8,
@@ -437,6 +439,7 @@ async fn e2e_produce_fetch_commit_and_restart() {
 
     // Restart: acked records survive, sequences continue, dedup persists.
     let config2 = DispatcherConfig {
+        replication: None,
         storage_root: root.clone(),
         lane_count: 2,
         lane_capacity: 8,
@@ -481,6 +484,7 @@ async fn e2e_produce_fetch_commit_and_restart() {
 async fn e2e_concurrent_producers_and_tiny_window_backpressure() {
     let root = temp_root("concurrent");
     let config = DispatcherConfig {
+        replication: None,
         storage_root: root.clone(),
         lane_count: 2,
         lane_capacity: 2,
@@ -542,6 +546,7 @@ async fn e2e_ack_means_recoverable() {
     // received, the record is visible to consumers and survives a restart.
     let root = temp_root("ack-recoverable");
     let config = DispatcherConfig {
+        replication: None,
         storage_root: root.clone(),
         lane_count: 1,
         lane_capacity: 4,
@@ -589,6 +594,7 @@ async fn e2e_ack_means_recoverable() {
 async fn e2e_reliable_delivery_fencing_and_malformed_frames() {
     let root = temp_root("reliable-delivery");
     let config = DispatcherConfig {
+        replication: None,
         storage_root: root.clone(),
         lane_count: 1,
         lane_capacity: 8,

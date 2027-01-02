@@ -16,6 +16,7 @@ pub struct CompletionEvent {
     /// slot state — the coordinator pairs it with the retired sequence.
     pub producer: Option<(u16, u64)>,
     pub resp: Option<tokio::sync::oneshot::Sender<crate::commit::IngressAck>>,
+    pub payload: Option<(Vec<u8>, Vec<u8>)>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -29,6 +30,12 @@ pub struct Retired {
     pub completion: Completion,
     pub producer: Option<(u16, u64)>,
     pub resp: Option<tokio::sync::oneshot::Sender<crate::commit::IngressAck>>,
+    pub payload: Option<(Vec<u8>, Vec<u8>)>,
+    /// Set by replication when the state machine reports this produce as
+    /// already applied (duplicate). Coordinator acks use it to return
+    /// ACK_DUPLICATE instead of ACK_COMMITTED after failover, when the
+    /// local ingress dedup store was seeded behind the replicated log.
+    pub duplicate: bool,
 }
 
 #[derive(Debug)]
@@ -261,6 +268,8 @@ impl ReorderBuffer {
             completion: event.completion,
             producer: event.producer,
             resp: event.resp,
+            payload: event.payload,
+            duplicate: false,
         })
     }
 
