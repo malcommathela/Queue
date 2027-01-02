@@ -1,6 +1,12 @@
-# Qune
+<p align="center">
+  <img src="assets/logo.png" width="220" alt="Qune logo">
+</p>
 
-A high-throughput, open-source message broker engine in Rust, exploring CPU-inspired superscalar pipelining and out-of-order execution.
+<h1 align="center">Qune</h1>
+
+<p align="center">
+  <em>A high-throughput, open-source message broker engine in Rust, exploring CPU-inspired superscalar pipelining and out-of-order execution.</em>
+</p>
 
 ## Design direction
 
